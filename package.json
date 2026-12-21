@@ -1,0 +1,17 @@
+{
+  "name": "celular-webcam",
+  "version": "1.0.0",
+  "description": "Use seu celular como webcam em 127.0.0.1 via rede local",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.5.0",
+    "qrcode": "^1.5.4",
+    "three": "^0.188.0"
+  }
+}

@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CelCam — Celular como Webcam (127.0.0.1)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 7l-7 5 7 5V7z"/>
+            <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">CelCam</div>
+          <div class="brand-sub">
+            <span class="dot" id="serverDot"></span>
+            <span id="serverStatusText">Conectando ao servidor local...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn" id="btnOpenWebcamMode" title="Abre janela limpa para capturar no OBS, Discord ou Meet">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+            <polyline points="15 3 21 3 21 9"/>
+            <line x1="10" y1="14" x2="21" y2="3"/>
+          </svg>
+          Modo Webcam
+        </button>
+
+        <button class="btn btn-primary" id="btnDevices">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="2" width="14" height="20" rx="2" ry="2"/>
+            <line x1="12" y1="18" x2="12.01" y2="18"/>
+          </svg>
+          Dispositivos
+          <span class="badge-count hidden" id="deviceCountBadge">0</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace-split" id="workspaceSplit">
+    <main class="stage-card">
+      <div class="video-viewport" id="viewport">
+        <video id="remoteVideo" class="video-el hidden" autoplay playsinline></video>
+        <img id="remoteMjpeg" class="video-el hidden" alt="Câmera do celular" />
+        <canvas id="trackingCanvas" class="tracking-canvas"></canvas>
+
+        <div class="live-hud hidden" id="liveHud">
+          <div class="hud-pill">
+            <span class="live-dot"></span>
+            <span id="hudDeviceName">Celular conectado</span>
+          </div>
+          <div class="hud-pill" id="hudTransport">WebRTC P2P</div>
+        </div>
+
+        <div class="tracking-hud hidden" id="trackingHud"></div>
+
+        <div class="idle-overlay" id="idleOverlay">
+          <div class="idle-icon">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+              <circle cx="12" cy="13" r="4"/>
+            </svg>
+          </div>
+          <h1 class="idle-title">Use seu celular como webcam</h1>
+          <p class="idle-desc">
+            Clique em <strong>Dispositivos</strong> para escanear a rede, encontrar seu celular e pedir permissão da câmera. Assim que você permitir no celular, a imagem aparece aqui ao vivo.
+          </p>
+          <div class="idle-steps">
+            <span class="step-pill"><strong>1.</strong> Abra o link/QR no celular</span>
+            <span class="step-pill"><strong>2.</strong> Clique em Dispositivos</span>
+            <span class="step-pill"><strong>3.</strong> Permita no celular</span>
+          </div>
+          <button class="btn btn-primary" id="btnIdleScan">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="2"/>
+              <path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/>
+            </svg>
+            Escanear dispositivos
+          </button>
+        </div>
+
+        <div class="waiting-overlay hidden" id="waitingOverlay">
+          <div class="spinner"></div>
+          <h2 id="waitingTitle">Aguardando permissão no celular...</h2>
+          <p id="waitingDesc" style="color: var(--text-muted); max-width: 400px; font-size: 0.9rem;">
+            Toque em <strong>Permitir câmera</strong> na tela do seu celular para iniciar a transmissão aqui.
+          </p>
+          <button class="btn btn-danger btn-sm" id="btnCancelWait">Cancelar</button>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <div class="controls-group">
+          <button class="btn btn-sm" id="btnSwitchCam" disabled title="Alterna entre câmera frontal e traseira no celular">
+            🔄 Trocar câmera
+          </button>
+          <select class="select-sm" id="selectResolution" title="Resolução desejada">
+            <option value="480p">480p (Leve)</option>
+            <option value="720p" selected>720p HD</option>
+            <option value="1080p">1080p Full HD</option>
+          </select>
+          <button class="btn btn-sm" id="btnMirror" disabled title="Espelhar horizontalmente (tecla M)">
+            ↔ Espelhar
+          </button>
+          <button class="btn btn-sm" id="btnRotate" disabled title="Girar imagem 90° (tecla R)">
+            ↻ Girar
+          </button>
+          <button class="btn btn-sm" id="btnTorch" disabled title="Ligar/desligar lanterna (quando disponível)">
+            🔦 Lanterna
+          </button>
+          <button class="btn btn-sm" id="btnMute" disabled title="Mutar/desmutar áudio do celular">
+            🔇 Áudio
+          </button>
+        </div>
+
+        <div class="controls-group">
+          <button class="btn btn-sm btn-studio3d" id="btnToggleStudio3D" title="Abrir réplica 3D estilo Blender e exportar animação">
+            🧊 Estúdio 3D
+          </button>
+          <button class="btn btn-sm btn-tracking" id="btnToggleTrackingPanel" title="Abrir/fechar todos os trackings">
+            🎯 Tracking
+          </button>
+          <button class="btn btn-sm btn-skeleton" id="btnQuickSkeleton" title="Ativar/ocultar o esqueleto (tecla E)">
+            🦴 Ativar Esqueleto
+          </button>
+          <button class="btn btn-sm" id="btnSnapshot" disabled title="Salvar foto atual em PNG">
+            📸 Foto
+          </button>
+          <button class="btn btn-sm" id="btnFullscreen" title="Tela cheia (tecla F)">
+            ⛶ Tela cheia
+          </button>
+          <button class="btn btn-danger btn-sm hidden" id="btnDisconnect">
+            Desconectar
+          </button>
+        </div>
+      </div>
+
+      <section class="tracking-panel hidden" id="trackingPanel" aria-label="Configurações de tracking e esqueleto">
+        <div class="tp-section">
+          <div class="tp-header">
+            <h3>🎯 Trackings em tempo real (100% local)</h3>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <select class="select-sm" id="selectPoseQuality" title="Qualidade do modelo de tracking de corpo 3D">
+                <option value="full" selected>Pose: Alta (Full)</option>
+                <option value="lite">Pose: Rápido (Lite)</option>
+              </select>
+              <button class="btn btn-sm" id="btnTrackAllOn">Ativar todos</button>
+              <button class="btn btn-sm" id="btnTrackAllOff">Limpar</button>
+            </div>
+          </div>
+
+          <div class="tp-grid">
+            <label class="track-toggle" id="wrapTrackPose">
+              <div class="track-toggle-info">
+                <strong>🧍 Corpo (Pose)</strong>
+                <span id="statusTrackPose">33 pontos + postura</span>
+              </div>
+              <input type="checkbox" id="chkTrackPose" />
+            </label>
+
+            <label class="track-toggle" id="wrapTrackHands">
+              <div class="track-toggle-info">
+                <strong>✋ Mãos e Dedos</strong>
+                <span id="statusTrackHands">21 pts × 2 + gestos</span>
+              </div>
+              <input type="checkbox" id="chkTrackHands" />
+            </label>
+
+            <label class="track-toggle" id="wrapTrackFace">
+              <div class="track-toggle-info">
+                <strong>😊 Rosto e Expressões</strong>
+                <span id="statusTrackFace">478 pts + íris + emoções</span>
+              </div>
+              <input type="checkbox" id="chkTrackFace" />
+            </label>
+
+            <label class="track-toggle" id="wrapTrackObjects">
+              <div class="track-toggle-info">
+                <strong>📦 Objetos</strong>
+                <span id="statusTrackObjects">Caixas + rótulos PT-BR</span>
+              </div>
+              <input type="checkbox" id="chkTrackObjects" />
+            </label>
+
+            <label class="track-toggle" id="wrapTrackMotion">
+              <div class="track-toggle-info">
+                <strong>⚡ Movimento</strong>
+                <span id="statusTrackMotion">Zonas ativas + %</span>
+              </div>
+              <input type="checkbox" id="chkTrackMotion" />
+            </label>
+          </div>
+          <div class="track-status-note" id="trackingStatusNote">
+            Ative um ou mais trackings acima. Os modelos rodam localmente no seu navegador (sem enviar vídeo para a nuvem).
+          </div>
+        </div>
+
+        <div class="tp-section">
+          <div class="tp-header">
+            <h3>🦴 Opções do Esqueleto</h3>
+          </div>
+
+          <div class="skel-options">
+            <label class="skel-check">
+              <input type="checkbox" id="chkShowSkeleton" checked />
+              <span>Mostrar esqueleto</span>
+            </label>
+            <label class="skel-check">
+              <input type="checkbox" id="chkSkeletonOnly" />
+              <span>Só esqueleto (fundo preto)</span>
+            </label>
+            <label class="skel-check">
+              <input type="checkbox" id="chkShowJoints" checked />
+              <span>Pontos nas juntas</span>
+            </label>
+            <label class="skel-check">
+              <input type="checkbox" id="chkShowFaceMesh" />
+              <span>Malha facial completa</span>
+            </label>
+            <label class="skel-check" style="grid-column: 1 / -1;">
+              <input type="checkbox" id="chkShowLabels" checked />
+              <span>Mostrar rótulos, gestos da mão e expressões faciais</span>
+            </label>
+          </div>
+
+          <div class="skel-style-row">
+            <label>
+              Cor:
+              <select class="select-sm" id="selectSkeletonTheme">
+                <option value="neon">Neon (multicor)</option>
+                <option value="matrix">Verde Matrix</option>
+                <option value="blue">Azul Elétrico</option>
+                <option value="orange">Laranja</option>
+                <option value="white">Branco</option>
+              </select>
+            </label>
+            <label>
+              Espessura:
+              <input type="range" id="rangeSkeletonWidth" min="1" max="5" step="0.5" value="2.5" />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <div class="stats-bar">
+        <div class="stats-items">
+          <span class="stat-item">Status: <strong id="statStatus">Aguardando dispositivo</strong></span>
+          <span class="stat-item">Resolução: <strong id="statRes">—</strong></span>
+          <span class="stat-item">FPS: <strong id="statFps">—</strong></span>
+          <span class="stat-item">Modo: <strong id="statMode">—</strong></span>
+        </div>
+        <span id="statLocalUrl">PC: 127.0.0.1:8080</span>
+      </div>
+    </main>
+
+    <section class="studio3d-card hidden" id="studio3dSection" aria-label="Estúdio 3D estilo Blender">
+      <div class="studio3d-topbar">
+        <div class="studio3d-title">
+          <span>🧊 Estúdio 3D — Réplica de Movimento</span>
+          <span class="blender-pill">Blender Ready</span>
+        </div>
+        <div class="studio3d-tools">
+          <select class="select-sm" id="selectStudio3DMode" title="Estilo do boneco 3D">
+            <option value="both" selected>Manequim + Ossos (Blender)</option>
+            <option value="mannequin">Só Manequim 3D</option>
+            <option value="armature">Só Armature (Ossos)</option>
+          </select>
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.78rem; color:#cbd5e1; margin:0 4px;">
+            Suavizar:
+            <input type="range" id="rangeStudio3DSmooth" min="0" max="0.85" step="0.05" value="0.42" style="width:78px; accent-color:#f97316;" />
+          </label>
+          <button class="btn btn-sm" id="btnStudio3DEnableHands" title="Ativar tracking de mãos para articular os dedos em 3D">
+            ✋ Dedos 3D
+          </button>
+          <button class="btn btn-sm" id="btnStudio3DMirror" title="Espelhar o manequim 3D esquerda/direita">
+            ↔ Espelhar 3D
+          </button>
+          <button class="btn btn-sm" id="btnStudio3DFocus" title="Alternar entre Lado a Lado e Foco 3D">
+            ⛶ Foco 3D
+          </button>
+          <button class="close-btn" id="btnCloseStudio3D" title="Fechar Estúdio 3D" style="width:30px; height:30px;">✕</button>
+        </div>
+      </div>
+
+      <div class="studio3d-viewport" id="studio3dContainer">
+        <div class="studio3d-overlay">
+          <span class="s3d-badge" id="s3dStatusBadge">Arraste para girar · Scroll zoom</span>
+          <span class="s3d-badge rec hidden" id="s3dRecBadge">● GRAVANDO · 0 frames</span>
+        </div>
+        <div class="studio3d-cambar">
+          <button type="button" data-cam="34">3/4</button>
+          <button type="button" data-cam="front">Frente</button>
+          <button type="button" data-cam="side">Lado</button>
+          <button type="button" data-cam="back">Trás</button>
+          <button type="button" data-cam="top">Topo</button>
+        </div>
+      </div>
+
+      <div class="studio3d-timeline">
+        <div class="s3d-timeline-left">
+          <button class="btn btn-sm btn-rec" id="btnS3DRecord">⏺ Gravar</button>
+          <button class="btn btn-sm" id="btnS3DPlay" disabled>▶ Play</button>
+          <button class="btn btn-sm" id="btnS3DClear" disabled>🗑 Limpar</button>
+          <input type="range" class="s3d-scrubber" id="s3dScrubber" min="0" max="0" value="0" disabled />
+          <span id="s3dFrameInfo" style="font-size:0.78rem; color:#cbd5e1; min-width:96px; text-align:right;">0 frames · 0.0s</span>
+        </div>
+      </div>
+
+      <div class="s3d-export-bar">
+        <span>
+          <strong>Como jogar no Blender:</strong> baixe o <strong>Script Blender (.py)</strong> → abra a aba <em>Scripting</em> → <em>Open</em> → clique em <em>Run Script (▶)</em> e aperte <em>Espaço</em>! (Ou importe o <strong>.bvh</strong> em <em>File → Import → Motion Capture</em>.)
+        </span>
+        <div class="s3d-export-btns">
+          <button class="btn btn-sm btn-blender" id="btnExportBlenderPy" disabled>⬇ Script Blender (.py)</button>
+          <button class="btn btn-sm" id="btnExportBvh" disabled>⬇ MoCap (.bvh)</button>
+          <button class="btn btn-sm" id="btnExportJson" disabled>⬇ JSON</button>
+        </div>
+      </div>
+    </section>
+    </div><!-- /workspace-split -->
+
+    <details class="help-card">
+      <summary>
+        <span>💡 Como usar essa câmera no Discord, Google Meet, Zoom ou OBS</span>
+        <span style="font-size: 0.78rem; color: var(--text-dim);">Clique para ver</span>
+      </summary>
+      <div class="help-body">
+        <p>
+          <strong>Opção rápida (funciona agora):</strong> clique em <strong>Modo Webcam</strong> no topo para abrir uma janela limpa só com o vídeo do celular. No OBS Studio, adicione uma <em>Captura de Janela</em> dessa janela e ative a <strong>Câmera Virtual</strong> do OBS para usar no Discord, Meet ou Zoom.
+        </p>
+        <p id="v4l2Hint">
+          <strong>Dica Linux:</strong> verificando suporte a câmera virtual <code>v4l2loopback</code>...
+        </p>
+      </div>
+    </details>
+  </div>
+
+  <!-- Modal Dispositivos -->
+  <div class="modal-backdrop hidden" id="devicesModal" role="dialog" aria-modal="true" aria-labelledby="devicesModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title" id="devicesModalTitle">
+          <span>📱 Dispositivos na rede</span>
+        </div>
+        <button class="close-btn" id="btnCloseModal" aria-label="Fechar">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Left: Scanner & found devices -->
+        <section class="panel-box">
+          <div class="panel-head">
+            <h3>Scanner de celulares</h3>
+            <button class="btn btn-sm" id="btnRescan">
+              Escanear novamente
+            </button>
+          </div>
+
+          <div class="scan-banner">
+            <div class="radar" id="radarIcon"></div>
+            <div class="scan-text">
+              <strong id="scanHeadline">Pronto para escanear</strong>
+              <span id="scanSubtext">Procura celulares que abriram o link ou QR Code do CelCam.</span>
+            </div>
+          </div>
+
+          <div class="device-list" id="deviceList">
+            <div class="device-empty">
+              Nenhum celular encontrado ainda.<br />
+              Aponte a câmera do celular para o QR Code ao lado para ele aparecer aqui.
+            </div>
+          </div>
+        </section>
+
+        <!-- Right: QR Code & local HTTPS URL -->
+        <section class="panel-box">
+          <div class="panel-head">
+            <h3>Abrir no celular</h3>
+            <select class="select-sm hidden" id="ipSelector" title="Selecionar interface de rede"></select>
+          </div>
+
+          <div class="qr-wrap" id="qrContainer">
+            <span style="color:#475569; font-size:0.8rem;">Gerando QR...</span>
+          </div>
+
+          <div class="url-copy-box">
+            <code id="phoneUrlText">https://...</code>
+            <button class="btn btn-sm" id="btnCopyUrl">Copiar</button>
+          </div>
+
+          <div class="tip-note">
+            <strong>Por que usa HTTPS no celular?</strong><br />
+            Navegadores de celular só liberam a câmera em conexão segura (HTTPS). Na primeira vez que abrir, toque em <strong>Avançado → Ir para o site</strong> para aceitar o certificado local deste PC.
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <canvas id="snapshotCanvas" class="hidden"></canvas>
+
+  <script type="module" src="/pc.js"></script>
+</body>
+</html>

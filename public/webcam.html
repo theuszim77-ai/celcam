@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CelCam — Modo Webcam</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #cbd5e1;
+    }
+    .stage {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+    video, img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    .tracking-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .hidden { display: none !important; }
+    .idle {
+      text-align: center;
+      padding: 20px;
+      font-size: 0.95rem;
+      opacity: 0.78;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage" id="viewport">
+    <video id="remoteVideo" class="hidden" autoplay playsinline muted></video>
+    <img id="remoteMjpeg" class="hidden" alt="Webcam" />
+    <canvas id="trackingCanvas" class="tracking-canvas"></canvas>
+    <div id="idleOverlay" class="idle">Aguardando transmissão do celular...<br />Conecte primeiro em <strong>http://127.0.0.1:8080</strong></div>
+  </div>
+  <script>window.CELCAM_WEBCAM_ONLY = true;</script>
+  <script type="module" src="/pc.js"></script>
+</body>
+</html>

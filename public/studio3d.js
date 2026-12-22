@@ -138,6 +138,8 @@ export class Studio3DViewer {
     this.targetFps = 30;
 
     this.currentJoints = makeDefaultJoints();
+    this.idleJoints = makeDefaultJoints();
+    this.dirty = true;
     this.lastGoodRaw = {};
     this.smoothers = {};
     this.handSmoothers = { left: [], right: [] };
@@ -197,9 +199,9 @@ export class Studio3DViewer {
     this.camera = new THREE.PerspectiveCamera(40, w / h, 0.05, 50);
     this.camera.position.set(1.35, 1.48, 2.85);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
     this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -214,6 +216,7 @@ export class Studio3DViewer {
     this.controls.maxDistance = 10;
     this.controls.maxPolarAngle = Math.PI * 0.496;
     this.controls.update();
+    this.controls.addEventListener('change', () => { this.dirty = true; });
 
     // 3-point studio lighting
     const hemi = new THREE.HemisphereLight('#dce6f5', '#2a2c30', 0.8);
@@ -514,26 +517,30 @@ export class Studio3DViewer {
         this.playIndex = (this.playIndex + 1) % this.recordFrames.length;
         const fr = this.recordFrames[this.playIndex];
         this.applyJointsToRig(fr.joints, fr.hands || { left: null, right: null });
+        this.dirty = true;
         this.onPlaybackTick(this.playIndex, this.recordFrames.length);
       }
     } else if (!this.hasLivePose && this.recordFrames.length === 0) {
       const t = now * 0.0018;
-      const idle = makeDefaultJoints();
-      idle.chest.y += Math.sin(t) * 0.009;
-      idle.head.y += Math.sin(t) * 0.011;
-      idle.lShoulder.y += Math.sin(t) * 0.007;
-      idle.rShoulder.y += Math.sin(t) * 0.007;
+      const idle = this.idleJoints;
+      idle.chest.y = 1.38 + Math.sin(t) * 0.009;
+      idle.head.y = 1.68 + Math.sin(t) * 0.011;
+      idle.lShoulder.y = 1.44 + Math.sin(t) * 0.007;
+      idle.rShoulder.y = 1.44 + Math.sin(t) * 0.007;
       this.applyJointsToRig(idle, { left: null, right: null });
+      this.dirty = true;
     }
 
     if (this.controls) this.controls.update();
-    if (this.renderer && this.scene && this.camera) {
+    if (this.dirty && this.renderer && this.scene && this.camera) {
       this.renderer.render(this.scene, this.camera);
+      this.dirty = false;
     }
   }
 
   updateFromPoseData(data) {
     if (!data) return;
+    this.dirty = true;
 
     const effectiveMirror = Boolean(data.mirrored) !== Boolean(this.mirror3D);
     const signX = effectiveMirror ? -1 : 1;
@@ -844,6 +851,7 @@ export class Studio3DViewer {
     this.playIndex = i;
     const fr = this.recordFrames[i];
     this.applyJointsToRig(fr.joints, fr.hands || { left: null, right: null });
+    this.dirty = true;
   }
 
   getFrames() {

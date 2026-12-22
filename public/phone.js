@@ -58,6 +58,20 @@
   let torchOn = false;
   let mjpegTimer = null;
   let mjpegInFlight = false;
+  let iceConfigPromise = null;
+  // Escada adaptativa do MJPEG (AIMD por medição de encode+fetch):
+  // desce rápido se o ciclo médio estoura, sobe devagar se a rede folga.
+  const MJPEG_LEVELS = [
+    { long: 960, q: 0.68, interval: 50 },
+    { long: 800, q: 0.60, interval: 66 },
+    { long: 640, q: 0.55, interval: 100 },
+    { long: 640, q: 0.45, interval: 150 },
+    { long: 480, q: 0.50, interval: 200 },
+  ];
+  let mjpegLevel = 1;
+  let mjpegWindowFrames = 0;
+  let mjpegWindowCycleMs = 0;
+  let mjpegGoodWindows = 0;
   let currentTransport = 'webrtc';
   let wakeLock = null;
 
@@ -150,9 +164,24 @@
     });
   }
 
+  const FALLBACK_ICE_SERVERS_PHONE = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+
+  function getIceServers() {
+    if (!iceConfigPromise) {
+      iceConfigPromise = fetch('/api/ice-config')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => (d && Array.isArray(d.iceServers) && d.iceServers.length ? d.iceServers : FALLBACK_ICE_SERVERS_PHONE))
+        .catch(() => FALLBACK_ICE_SERVERS_PHONE);
+    }
+    return iceConfigPromise;
+  }
+
   function stopMjpegLoop() {
     if (mjpegTimer) {
-      clearInterval(mjpegTimer);
+      clearTimeout(mjpegTimer);
       mjpegTimer = null;
     }
     mjpegInFlight = false;
@@ -160,26 +189,44 @@
 
   function startMjpegLoop(resolution = currentResolution) {
     stopMjpegLoop();
+    // Modo MJPEG: fecha o peer WebRTC para os dois lados concordarem no transporte.
+    if (pc) {
+      try { pc.close(); } catch {}
+      pc = null;
+    }
     currentTransport = 'mjpeg';
     streamModeLabel.textContent = 'Transmitindo (Modo compatível)';
     sendSignal(activePcId || '', 'status', { status: 'streaming', transport: 'mjpeg' }).catch(() => {});
 
-    const maxWidth = resolution === '1080p' ? 1280 : (resolution === '480p' ? 640 : 960);
+    mjpegLevel = resolution === '1080p' ? 0 : (resolution === '480p' ? 2 : 1);
+    mjpegWindowFrames = 0;
+    mjpegWindowCycleMs = 0;
+    mjpegGoodWindows = 0;
+    const resLongCap = resolution === '1080p' ? 1280 : (resolution === '480p' ? 640 : 960);
+    const ctx = frameCanvas.getContext('2d');
 
-    mjpegTimer = setInterval(() => {
-      if (mjpegInFlight || !localStream || !localVideo.videoWidth) return;
+    // Loop auto-agendado: o próximo frame só é enfileirado depois que encode+
+    // fetch do anterior terminam (sem overlap e sem tempo morto de setInterval).
+    const tick = () => {
+      mjpegTimer = null;
+      if (currentTransport !== 'mjpeg' || !localStream) return;
+      if (!localVideo.videoWidth) {
+        mjpegTimer = setTimeout(tick, 50);
+        return;
+      }
+      const level = MJPEG_LEVELS[mjpegLevel];
+      const longCap = Math.min(level.long, resLongCap);
       const vw = localVideo.videoWidth;
       const vh = localVideo.videoHeight;
-      const scale = Math.min(1, maxWidth / vw);
-      const cw = Math.round(vw * scale);
-      const ch = Math.round(vh * scale);
-
-      frameCanvas.width = cw;
-      frameCanvas.height = ch;
-      const ctx = frameCanvas.getContext('2d');
+      const scale = Math.min(1, longCap / Math.max(vw, vh));
+      const cw = Math.max(2, Math.round(vw * scale));
+      const ch = Math.max(2, Math.round(vh * scale));
+      if (frameCanvas.width !== cw || frameCanvas.height !== ch) {
+        frameCanvas.width = cw;
+        frameCanvas.height = ch;
+      }
+      const cycleStart = performance.now();
       ctx.drawImage(localVideo, 0, 0, cw, ch);
-
-      mjpegInFlight = true;
       frameCanvas.toBlob(async (blob) => {
         try {
           if (blob && localStream) {
@@ -191,10 +238,32 @@
           }
         } catch {}
         finally {
-          mjpegInFlight = false;
+          mjpegWindowFrames++;
+          mjpegWindowCycleMs += performance.now() - cycleStart;
+          if (mjpegWindowFrames >= 20) {
+            const avg = mjpegWindowCycleMs / mjpegWindowFrames;
+            if (avg > 170 && mjpegLevel < MJPEG_LEVELS.length - 1) {
+              mjpegLevel++;
+              mjpegGoodWindows = 0;
+            } else if (avg < 100) {
+              mjpegGoodWindows++;
+              if (mjpegGoodWindows >= 3 && mjpegLevel > 0) {
+                mjpegLevel--;
+                mjpegGoodWindows = 0;
+              }
+            } else {
+              mjpegGoodWindows = 0;
+            }
+            mjpegWindowFrames = 0;
+            mjpegWindowCycleMs = 0;
+          }
+          if (currentTransport === 'mjpeg' && localStream) {
+            mjpegTimer = setTimeout(tick, MJPEG_LEVELS[mjpegLevel].interval);
+          }
         }
-      }, 'image/jpeg', 0.68);
-    }, 50); // ~20 FPS (limite real depende de encode/rede; mjpegInFlight evita fila)
+      }, 'image/jpeg', level.q);
+    };
+    mjpegTimer = setTimeout(tick, 0);
   }
 
   async function createAndSendOffer(targetPcId) {
@@ -208,12 +277,7 @@
     }
     pendingCandidates = [];
 
-    const peer = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-      ],
-    });
+    const peer = new RTCPeerConnection({ iceServers: await getIceServers() });
     pc = peer;
 
     for (const track of localStream.getTracks()) {
@@ -226,9 +290,21 @@
       }
     };
 
-    peer.onconnectionstatechange = () => {
+    peer.onconnectionstatechange = async () => {
       if (peer !== pc) return;
       if (peer.connectionState === 'connected') {
+        // Tracking prefere fps a resolução: trava bitrate e mantém framerate.
+        try {
+          for (const sender of peer.getSenders()) {
+            if (!sender.track) continue;
+            const params = sender.getParameters();
+            if (params.encodings && params.encodings[0]) {
+              params.encodings[0].maxBitrate = 2500000;
+              params.degradationPreference = 'maintain-framerate';
+              await sender.setParameters(params);
+            }
+          }
+        } catch {}
         streamModeLabel.textContent = 'Transmitindo ao vivo (WebRTC)';
         sendSignal('', 'status', { status: 'streaming', transport: 'webrtc' }).catch(() => {});
       } else if (peer.connectionState === 'failed') {
@@ -332,6 +408,12 @@
 
   async function applyResolution(res) {
     currentResolution = res;
+    if (currentTransport === 'mjpeg') {
+      mjpegLevel = res === '1080p' ? 0 : (res === '480p' ? 2 : 1);
+      mjpegWindowFrames = 0;
+      mjpegWindowCycleMs = 0;
+      mjpegGoodWindows = 0;
+    }
     if (!localStream) return;
     const videoTrack = localStream.getVideoTracks()[0];
     if (!videoTrack) return;
@@ -462,6 +544,11 @@
         if (!audioEnabled) toggleAudio();
       } else if (msg.action === 'start-mjpeg') {
         if (localStream) startMjpegLoop(msg.resolution || currentResolution);
+      } else if (msg.action === 'restart-offer') {
+        if (localStream && msg.from) {
+          activePcId = msg.from;
+          createAndSendOffer(msg.from).catch(() => startMjpegLoop(currentResolution));
+        }
       } else if (msg.action === 'request-offer') {
         if (localStream && msg.from) {
           activePcId = msg.from;

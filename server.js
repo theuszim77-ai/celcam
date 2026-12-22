@@ -203,6 +203,8 @@ const mjpegSubscribers = new Map();
 /** @type {Map<string, { buffer: Buffer, ts: number }>} */
 const lastFrames = new Map();
 
+const mjpegStats = { frames: 0, bytes: 0, dropped: 0, maxWritable: 0 };
+
 function sendSse(res, event, data) {
   try {
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -281,6 +283,19 @@ setInterval(() => {
     }
   }
 }, 15000).unref();
+
+// Vazão do relay MJPEG a cada 10s (frames/s, kbps de entrada, drops por backpressure)
+setInterval(() => {
+  if (mjpegStats.frames > 0) {
+    const fps = mjpegStats.frames / 10;
+    const kbps = Math.round((mjpegStats.bytes * 8) / 10 / 1000);
+    console.log(`[MJPEG] ${fps.toFixed(1)} fps · ${kbps} kbps in · drops ${mjpegStats.dropped} · maxWritable ${Math.round(mjpegStats.maxWritable / 1024)}KB`);
+    mjpegStats.frames = 0;
+    mjpegStats.bytes = 0;
+    mjpegStats.dropped = 0;
+    mjpegStats.maxWritable = 0;
+  }
+}, 10000).unref();
 
 // --- HTTP helpers ---
 
@@ -456,6 +471,25 @@ function createRequestHandler(isHttps) {
           v4l2Available: isV4l2Available(),
           devices: getSerializedPhones(),
         });
+      }
+
+      if (pathname === '/api/ice-config' && req.method === 'GET') {
+        const iceServers = [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+        ];
+        const turnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (turnUrls.length > 0) {
+          iceServers.push({
+            urls: turnUrls,
+            username: process.env.TURN_USERNAME || '',
+            credential: process.env.TURN_CREDENTIAL || '',
+          });
+        }
+        return sendJson(res, 200, { iceServers });
       }
 
       if (pathname === '/api/devices' && req.method === 'GET') {
@@ -742,6 +776,8 @@ function createRequestHandler(isHttps) {
         if (buf.length < 32) {
           return sendJson(res, 400, { error: 'Frame vazio' });
         }
+        mjpegStats.frames++;
+        mjpegStats.bytes += buf.length;
         lastFrames.set(deviceId, { buffer: buf, ts: Date.now() });
         const p = phones.get(deviceId);
         if (p) {
@@ -759,27 +795,40 @@ function createRequestHandler(isHttps) {
           );
           const footer = Buffer.from('\r\n');
           for (const sub of subs) {
+            // Backpressure: assinante lento recebe descarte de frames velhos
+            // (multipart se ressincroniza na próxima part), nunca fila crescente.
+            const wl = sub.writableLength || 0;
+            if (wl > mjpegStats.maxWritable) mjpegStats.maxWritable = wl;
+            if (wl > 512 * 1024) {
+              mjpegStats.dropped++;
+              continue;
+            }
             try {
+              sub.cork();
               sub.write(header);
               sub.write(buf);
               sub.write(footer);
+              sub.uncork();
             } catch {
               subs.delete(sub);
             }
           }
         }
-        return sendJson(res, 200, { ok: true });
+        res.writeHead(204);
+        return res.end();
       }
 
       if (pathname === '/api/mjpeg' && req.method === 'GET') {
         const deviceId = String(urlObj.searchParams.get('deviceId') || '').slice(0, 64);
         if (!deviceId) return sendJson(res, 400, { error: 'deviceId obrigatório' });
 
+        try { req.socket.setNoDelay(true); } catch {}
         res.writeHead(200, {
           'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
           'Cache-Control': 'no-cache, no-store, must-revalidate',
           Pragma: 'no-cache',
           Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
         });
         res.flushHeaders?.();
 

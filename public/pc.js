@@ -126,6 +126,10 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   let pc = null;
   let pendingCandidates = [];
   let transportMode = 'idle'; // 'idle' | 'webrtc' | 'mjpeg'
+  let iceServersPromise = null;
+  let iceRestartAttempted = false;
+  let mjpegFrameCount = 0;
+  let mjpegLoadBound = false;
   let fallbackTimer = null;
   let statsTimer = null;
   let prevFramesDecoded = 0;
@@ -192,8 +196,9 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (summary.trackingFps > 0) {
       chips.push(`<span class="thud-chip">FPS IA: ${summary.trackingFps}</span>`);
     }
-    if (summary.inferMs > 0) {
-      chips.push(`<span class="thud-chip">IA ~${summary.inferMs}ms</span>`);
+    const inferShown = summary.inferPoseMs > 0 ? summary.inferPoseMs : summary.inferMs;
+    if (inferShown > 0) {
+      chips.push(`<span class="thud-chip">IA ~${inferShown}ms</span>`);
     }
     trackingHud.innerHTML = chips.join('');
     trackingHud.classList.remove('hidden');
@@ -643,13 +648,38 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
 
   // --- WebRTC & MJPEG Fallback ---
 
+  const FALLBACK_ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+
+  // STUN público sempre; TURN entra se o servidor tiver TURN_* configurado
+  // (GET /api/ice-config). Cacheado: buscado uma vez por sessão.
+  function getIceServers() {
+    if (!iceServersPromise) {
+      iceServersPromise = fetch('/api/ice-config')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => (d && Array.isArray(d.iceServers) && d.iceServers.length ? d.iceServers : FALLBACK_ICE_SERVERS))
+        .catch(() => FALLBACK_ICE_SERVERS);
+    }
+    return iceServersPromise;
+  }
+
+  function bindMjpegCounter() {
+    if (mjpegLoadBound || !remoteMjpeg) return;
+    mjpegLoadBound = true;
+    remoteMjpeg.addEventListener('load', () => { mjpegFrameCount++; });
+  }
+
   function startFallbackTimer(deviceId) {
     if (fallbackTimer) clearTimeout(fallbackTimer);
+    // 10s após o answer: DTLS/ICE em rede móvel frequentemente demora >4s.
+    // (O timer NÃO é mais armado na permissão — antes do offer existir.)
     fallbackTimer = setTimeout(() => {
       if (activeDeviceId === deviceId && transportMode !== 'webrtc') {
         switchToMjpegFallback(deviceId);
       }
-    }, 4000);
+    }, 10000);
   }
 
   function switchToMjpegFallback(deviceId) {
@@ -663,6 +693,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     }
     sendSignal(deviceId, 'control', { action: 'start-mjpeg', resolution: selectResolution?.value || '720p' }).catch(() => {});
 
+    bindMjpegCounter();
     remoteVideo.classList.add('hidden');
     remoteMjpeg.src = `/api/mjpeg?deviceId=${encodeURIComponent(deviceId)}&t=${Date.now()}`;
     remoteMjpeg.classList.remove('hidden');
@@ -674,7 +705,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (hudTransport) hudTransport.textContent = 'Modo compatível (MJPEG)';
     if (statStatus) statStatus.textContent = 'Ao vivo';
     if (statMode) statMode.textContent = 'MJPEG Relay';
-    if (statFps) statFps.textContent = '~15';
+    if (statFps) statFps.textContent = '—';
 
     applyTransform();
     setControlsEnabled(true);
@@ -683,10 +714,18 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     toast('Vídeo conectado em modo compatível (MJPEG).', 'success');
 
     if (statsTimer) clearInterval(statsTimer);
+    let prevMjpegCount = mjpegFrameCount;
+    let prevMjpegTs = Date.now();
     statsTimer = setInterval(() => {
       if (remoteMjpeg.naturalWidth && statRes) {
         statRes.textContent = `${remoteMjpeg.naturalWidth}×${remoteMjpeg.naturalHeight}`;
       }
+      const now = Date.now();
+      if (statFps && now > prevMjpegTs) {
+        statFps.textContent = String(Math.round(((mjpegFrameCount - prevMjpegCount) * 1000) / (now - prevMjpegTs)));
+      }
+      prevMjpegCount = mjpegFrameCount;
+      prevMjpegTs = now;
     }, 1000);
   }
 
@@ -709,12 +748,8 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     }
     pendingCandidates = [];
 
-    const peer = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-      ],
-    });
+    iceRestartAttempted = false;
+    const peer = new RTCPeerConnection({ iceServers: await getIceServers() });
     pc = peer;
 
     peer.onicecandidate = (ev) => {
@@ -726,15 +761,29 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     peer.onconnectionstatechange = () => {
       if (peer !== pc) return;
       if (peer.connectionState === 'connected') {
+        iceRestartAttempted = false;
         if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
       } else if (peer.connectionState === 'failed') {
         switchToMjpegFallback(deviceId);
       } else if (peer.connectionState === 'disconnected') {
-        setTimeout(() => {
-          if (peer === pc && peer.connectionState !== 'connected' && activeDeviceId === deviceId) {
-            switchToMjpegFallback(deviceId);
-          }
-        }, 2500);
+        // Tenta recuperar com restartIce (handover Wi-Fi/dados) antes de
+        // desistir para MJPEG; o celular refaz a oferta via 'restart-offer'.
+        if (!iceRestartAttempted) {
+          iceRestartAttempted = true;
+          try { peer.restartIce(); } catch {}
+          sendSignal(deviceId, 'control', { action: 'restart-offer' }).catch(() => {});
+          setTimeout(() => {
+            if (peer === pc && peer.connectionState !== 'connected' && activeDeviceId === deviceId) {
+              switchToMjpegFallback(deviceId);
+            }
+          }, 6000);
+        } else {
+          setTimeout(() => {
+            if (peer === pc && peer.connectionState !== 'connected' && activeDeviceId === deviceId) {
+              switchToMjpegFallback(deviceId);
+            }
+          }, 2500);
+        }
       }
     };
 
@@ -867,7 +916,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
         if (waitingTitle) waitingTitle.textContent = 'Permissão concedida! Conectando vídeo...';
         if (waitingDesc) waitingDesc.textContent = `Estabelecendo transmissão com ${data.deviceName || 'celular'}...`;
         toast(`Permissão concedida em ${data.deviceName || 'celular'}!`, 'success');
-        startFallbackTimer(data.deviceId);
+        // Sem armar o fallback aqui: o timer de 10s começa após o answer do PC.
       } else {
         toast(`Permissão recusada em ${data.deviceName || 'celular'}.`, 'error');
         resetStreamUI('Permissão recusada');
@@ -1186,6 +1235,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
         workspaceSplit.classList.toggle('focus-3d', show && focus3D);
       }
       if (show) {
+        tracker.setPoseDataEnabled(true);
         studio3d.start();
         setTimeout(() => studio3d.handleResize(), 60);
         const cur = tracker.getSettings();
@@ -1199,6 +1249,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
           btnStudio3DFocus.classList.remove('active');
           btnStudio3DFocus.textContent = '⛶ Foco 3D';
         }
+        tracker.setPoseDataEnabled(false);
         studio3d.stop();
       }
     };

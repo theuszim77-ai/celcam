@@ -199,9 +199,31 @@ export class CelCamTracker {
     this.faceContourConns = null;
     this.faceIrisConns = null;
 
-    // Intermediate canvas so MJPEG <img> always works reliably with MediaPipe WebGL
+    // Intermediate canvases so MJPEG <img> always works reliably with MediaPipe
+    // WebGL, and so inference runs on reduced inputs (640px pose / 960px detalhe)
+    // instead of re-uploading the full-res frame to every model.
     this.inputCanvas = document.createElement('canvas');
     this.inputCtx = this.inputCanvas.getContext('2d');
+    this.detailCanvas = document.createElement('canvas');
+    this.detailCtx = this.detailCanvas.getContext('2d');
+    this.poseInput = null;
+    this.detailInput = null;
+    // Fingerprint 32x18 para detectar "frame novo" em MJPEG (<img> não tem
+    // currentTime como o <video>) e não re-inferir a mesma imagem no rAF.
+    this.fingerprintCanvas = document.createElement('canvas');
+    this.fingerprintCanvas.width = 32;
+    this.fingerprintCanvas.height = 18;
+    this.fingerprintCtx = this.fingerprintCanvas.getContext('2d', { willReadFrequently: true });
+    this.lastSourceKey = '';
+    this.lastInferRoundTs = 0;
+    this.hasDrawn = false;
+    this.drawDirty = true;
+    this.cachedPoseSmoothed = null;
+    this.cachedPoseRawRef = null;
+    this.cachedHandSmoothed = null;
+    this.handSmoothersByKey = {};
+    this.poseDataEnabled = false;
+    this.inferErrorMsg = '';
 
     // One-Euro smoothers: cutoff maior = menos atraso percebido (mais snappy)
     this.pose2DSmoothers = [
@@ -216,6 +238,10 @@ export class CelCamTracker {
     // roda a cada frame — pose é prioridade, mãos/rosto/objetos alternam.
     this.frameSeq = 0;
     this.inferEmaMs = 0;
+    this.inferEmaByModel = { pose: 0, hands: 0, face: 0, objects: 0 };
+    this.lastInferTs = { pose: 0, hands: 0, face: 0, objects: 0 };
+    this.inferPlan = null;
+    this.inferPlanFrame = -1;
     this.currentPoseModelQuality = null;
 
     // Motion tracking buffer
@@ -364,6 +390,7 @@ export class CelCamTracker {
   }
 
   async updateSetting(key, value) {
+    this.drawDirty = true;
     this.settings[key] = value;
     saveSettings(this.settings);
     this.onSettingsChange(this.getSettings());
@@ -410,6 +437,7 @@ export class CelCamTracker {
   }
 
   async applyBulkSettings(partial) {
+    this.drawDirty = true;
     Object.assign(this.settings, partial);
     saveSettings(this.settings);
     this.onSettingsChange(this.getSettings());
@@ -439,6 +467,7 @@ export class CelCamTracker {
   syncFromStorage() {
     const fresh = loadSettings();
     const prev = this.settings;
+    this.drawDirty = true;
     this.settings = fresh;
     this.onSettingsChange(this.getSettings());
     const toLoad = ['pose', 'hands', 'face', 'objects'].filter((k) => fresh[k] && !this.models[k]);
@@ -691,25 +720,36 @@ export class CelCamTracker {
     return 'Corpo detectado';
   }
 
-  drawConnections(landmarks, connections, rect, color, lineWidth) {
+  drawConnections(landmarks, connections, rect, color, lineWidth, glow = false) {
     const ctx = this.ctx;
+    const buildPath = () => {
+      ctx.beginPath();
+      for (const [a, b] of connections) {
+        const p1 = landmarks[a];
+        const p2 = landmarks[b];
+        if (!p1 || !p2) continue;
+        if (p1.visibility !== undefined && p1.visibility < 0.1) continue;
+        if (p2.visibility !== undefined && p2.visibility < 0.1) continue;
+        ctx.moveTo(rect.drawX + p1.x * rect.drawW, rect.drawY + p1.y * rect.drawH);
+        ctx.lineTo(rect.drawX + p2.x * rect.drawW, rect.drawY + p2.y * rect.drawH);
+      }
+    };
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = lineWidth;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.shadowColor = color;
-    ctx.shadowBlur = this.settings.skeletonOnly ? 10 : 4;
-    ctx.beginPath();
-    for (const [a, b] of connections) {
-      const p1 = landmarks[a];
-      const p2 = landmarks[b];
-      if (!p1 || !p2) continue;
-      if (p1.visibility !== undefined && p1.visibility < 0.1) continue;
-      if (p2.visibility !== undefined && p2.visibility < 0.1) continue;
-      ctx.moveTo(rect.drawX + p1.x * rect.drawW, rect.drawY + p1.y * rect.drawH);
-      ctx.lineTo(rect.drawX + p2.x * rect.drawW, rect.drawY + p2.y * rect.drawH);
+    // Glow via 2º traço largo translúcido (barato) em vez de shadowBlur,
+    // que força blur em software por traço e era o maior custo de desenho.
+    if (glow) {
+      ctx.save();
+      ctx.globalAlpha = 0.16;
+      ctx.lineWidth = lineWidth * 2.8;
+      buildPath();
+      ctx.stroke();
+      ctx.restore();
     }
+    ctx.lineWidth = lineWidth;
+    buildPath();
     ctx.stroke();
     ctx.restore();
   }
@@ -718,35 +758,109 @@ export class CelCamTracker {
     const ctx = this.ctx;
     ctx.save();
     ctx.fillStyle = color;
+    ctx.beginPath();
     for (const p of landmarks) {
       if (p.visibility !== undefined && p.visibility < 0.1) continue;
-      ctx.beginPath();
+      ctx.moveTo(rect.drawX + p.x * rect.drawW + radius, rect.drawY + p.y * rect.drawH);
       ctx.arc(rect.drawX + p.x * rect.drawW, rect.drawY + p.y * rect.drawH, radius, 0, Math.PI * 2);
-      ctx.fill();
     }
+    ctx.fill();
     ctx.restore();
   }
 
-  // Com >=2 modelos ativos, escalona as inferências entre frames para não
-  // bloquear a main thread com tudo a cada frame: pose a cada frame novo,
-  // mãos em frames pares, rosto a cada 3 frames, objetos a cada 4.
-  shouldInfer(key) {
+  // Orçamento de inferência por tempo (não mais por % do frame, que coincidia
+  // e somava os 4 modelos no mesmo tick): a pose é prioritária (com intervalo
+  // adaptativo se o EMA dela estiver alto) e no máximo UM modelo secundário
+  // roda por frame novo — mãos >=70ms, rosto >=120ms, objetos >=220ms.
+  planInference(nowMs) {
     const active = ['pose', 'hands', 'face', 'objects'].filter(
       (k) => this.settings[k] && this.models[k]
-    ).length;
-    if (active <= 1 || key === 'pose') return true;
-    if (key === 'hands') return this.frameSeq % 2 === 0;
-    if (key === 'face') return this.frameSeq % 3 === 0;
-    if (key === 'objects') return this.frameSeq % 4 === 2;
+    );
+    const plan = { pose: false, hands: false, face: false, objects: false };
+    if (active.length <= 1) {
+      for (const k of active) plan[k] = true;
+    } else {
+      if (active.includes('pose')) {
+        const emaPose = this.inferEmaByModel.pose || 0;
+        const poseInterval = emaPose > 60 ? 100 : emaPose > 35 ? 66 : 0;
+        plan.pose = nowMs - this.lastInferTs.pose >= poseInterval;
+      }
+      const intervals = { hands: 70, face: 120, objects: 220 };
+      const due = ['hands', 'face', 'objects']
+        .filter((k) => active.includes(k) && nowMs - this.lastInferTs[k] >= intervals[k])
+        .sort((a, b) =>
+          (nowMs - this.lastInferTs[b]) / intervals[b] -
+          (nowMs - this.lastInferTs[a]) / intervals[a]
+        );
+      if (due.length > 0) plan[due[0]] = true;
+    }
+    this.inferPlan = plan;
+    this.inferPlanFrame = this.frameSeq;
+  }
+
+  shouldInfer(key) {
+    if (this.inferPlan && this.inferPlanFrame === this.frameSeq) {
+      return Boolean(this.inferPlan[key]);
+    }
     return true;
   }
 
-  timedDetect(fn) {
+  timedDetect(key, fn, fallback = null) {
     const t0 = performance.now();
-    const out = fn();
-    const dt = performance.now() - t0;
-    this.inferEmaMs = this.inferEmaMs === 0 ? dt : this.inferEmaMs * 0.8 + dt * 0.2;
-    return out;
+    try {
+      const out = fn();
+      const dt = performance.now() - t0;
+      this.inferEmaMs = this.inferEmaMs === 0 ? dt : this.inferEmaMs * 0.8 + dt * 0.2;
+      const prev = this.inferEmaByModel[key] || 0;
+      this.inferEmaByModel[key] = prev === 0 ? dt : prev * 0.8 + dt * 0.2;
+      this.lastInferTs[key] = t0;
+      return out;
+    } catch (err) {
+      // Um modelo que falha não derruba os demais nem descarta o último resultado bom.
+      this.inferErrorMsg = err?.message || String(err);
+      console.warn(`[Tracking infer ${key}]`, this.inferErrorMsg);
+      return fallback;
+    }
+  }
+
+  setPoseDataEnabled(flag) {
+    this.poseDataEnabled = Boolean(flag);
+  }
+
+  // Hash barato (amostra 32x18) para saber se o <img> MJPEG já tem frame novo.
+  fingerprintOf(src) {
+    try {
+      this.fingerprintCtx.drawImage(src.el, 0, 0, 32, 18);
+      const data = this.fingerprintCtx.getImageData(0, 0, 32, 18).data;
+      let h = 2166136261;
+      for (let i = 0; i < data.length; i += 28) {
+        h ^= data[i];
+        h = Math.imul(h, 16777619);
+        h ^= data[i + 1];
+        h = Math.imul(h, 16777619);
+      }
+      return `${src.width}x${src.height}:${h >>> 0}`;
+    } catch {
+      return `${src.width}x${src.height}:?${performance.now() | 0}`;
+    }
+  }
+
+  // Entrada reduzida e compartilhada: pose em 640px, detalhe (mãos/rosto/
+  // objetos) em 960px no lado maior. Para <video> pequeno, passa o próprio
+  // elemento (caminho GPU direto); MJPEG sempre via canvas.
+  prepareInferInput(src, canvas, ctx, maxEdge) {
+    if (src.kind === 'video' && src.width <= maxEdge && src.height <= maxEdge) {
+      return src.el;
+    }
+    const scale = Math.min(1, maxEdge / Math.max(src.width, src.height));
+    const w = Math.max(1, Math.round(src.width * scale));
+    const h = Math.max(1, Math.round(src.height * scale));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    ctx.drawImage(src.el, 0, 0, w, h);
+    return canvas;
   }
 
   processFrame() {
@@ -767,22 +881,48 @@ export class CelCamTracker {
       return;
     }
 
-    // Prepare MediaPipe input element: use intermediate canvas for MJPEG <img>
-    let mpInput = src.el;
-    if (src.kind === 'img') {
-      if (this.inputCanvas.width !== src.width || this.inputCanvas.height !== src.height) {
-        this.inputCanvas.width = src.width;
-        this.inputCanvas.height = src.height;
+    // Dedup de frames: em MJPEG (<img>), o rAF roda a 60Hz sobre a mesma
+    // imagem de ~20fps — sem isto, a mesma foto era re-inferida 3-6x.
+    // Sem frame novo (e sem mudança de setting/resize), mantém o canvas
+    // anterior: nem copia, nem infere, nem redesenha/refiltra.
+    const nowEarly = performance.now();
+    let isNewSourceFrame;
+    if (src.kind === 'video') {
+      isNewSourceFrame = src.el.readyState >= 2 && src.el.currentTime !== this.lastVideoTime;
+    } else if (src.kind === 'img') {
+      const fpKey = this.fingerprintOf(src);
+      isNewSourceFrame =
+        fpKey !== this.lastSourceKey || nowEarly - this.lastInferRoundTs >= 150;
+      if (isNewSourceFrame) {
+        this.lastSourceKey = fpKey;
+        this.lastInferRoundTs = nowEarly;
       }
-      this.inputCtx.drawImage(src.el, 0, 0, src.width, src.height);
-      mpInput = this.inputCanvas;
+    } else {
+      isNewSourceFrame = true;
+    }
+    const parentEl = this.canvas.parentElement;
+    const sizeChanged = Boolean(parentEl) &&
+      (parentEl.clientWidth !== this._lastCw || parentEl.clientHeight !== this._lastCh);
+    if (!isNewSourceFrame && this.hasDrawn && !this.drawDirty && !sizeChanged) {
+      if (nowEarly - this.lastStatsEmitTs >= 250) {
+        this.lastStatsEmitTs = nowEarly;
+        this.onStats(this.summary, true);
+      }
+      return;
     }
 
+    // Entradas reduzidas compartilhadas: pose 640px, detalhe 960px (lado maior).
+    this.poseInput = this.prepareInferInput(src, this.inputCanvas, this.inputCtx, 640);
+    this.detailInput = this.prepareInferInput(src, this.detailCanvas, this.detailCtx, 960);
+    const inferW = this.detailInput === src.el ? src.width : this.detailInput.width;
+    const inferH = this.detailInput === src.el ? src.height : this.detailInput.height;
+
     // Resize canvas cleanly to match container CSS pixels
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const parent = this.canvas.parentElement;
     const cw = parent ? parent.clientWidth : src.width;
     const ch = parent ? parent.clientHeight : src.height;
+    this._lastCw = cw; this._lastCh = ch;
     const targetW = Math.max(1, Math.round(cw * dpr));
     const targetH = Math.max(1, Math.round(ch * dpr));
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
@@ -801,12 +941,10 @@ export class CelCamTracker {
       // Subtle grid on mocap mode
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
       ctx.lineWidth = 1;
-      for (let x = 0; x < cw; x += 48) {
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, ch); ctx.stroke();
-      }
-      for (let y = 0; y < ch; y += 48) {
-        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cw, y); ctx.stroke();
-      }
+      ctx.beginPath();
+      for (let x = 0; x < cw; x += 48) { ctx.moveTo(x, 0); ctx.lineTo(x, ch); }
+      for (let y = 0; y < ch; y += 48) { ctx.moveTo(0, y); ctx.lineTo(cw, y); }
+      ctx.stroke();
     } else {
       ctx.clearRect(0, 0, cw, ch);
     }
@@ -818,11 +956,11 @@ export class CelCamTracker {
 
     const nowMs = performance.now();
     // MediaPipe VIDEO mode requires strictly increasing INTEGER timestamps (ms)
-    const canRunNewVideo =
-      src.kind !== 'video' || (src.el.readyState >= 2 && src.el.currentTime !== this.lastVideoTime);
+    const canRunNewVideo = isNewSourceFrame;
     let ts = this.lastTimestamp;
     if (canRunNewVideo) {
       this.frameSeq++;
+      this.planInference(nowMs);
       if (src.kind === 'video') this.lastVideoTime = src.el.currentTime;
       ts = Math.max(Math.round(nowMs), this.lastTimestamp + 1);
       this.lastTimestamp = ts;
@@ -840,6 +978,7 @@ export class CelCamTracker {
       motionPercent: 0,
       trackingFps: this.summary.trackingFps,
       inferMs: Math.round(this.inferEmaMs),
+      inferPoseMs: Math.round(this.inferEmaByModel.pose || 0),
       waitingVideo: false,
       lastError: '',
     };
@@ -847,7 +986,7 @@ export class CelCamTracker {
     try {
       // 1. Motion tracking (always instant, 100% local)
       if (this.settings.motion) {
-        const motionRes = this.detectMotion(mpInput, nowMs);
+        const motionRes = this.detectMotion(this.poseInput, nowMs);
         newSummary.motionPercent = motionRes.percent;
         for (const box of motionRes.boxes) {
           const x = rect.drawX + box.x * rect.drawW;
@@ -876,67 +1015,41 @@ export class CelCamTracker {
         }
       }
 
-      // 2. Object Detection (throttled ~120ms for smooth FPS)
-      if (this.settings.objects && this.models.objects) {
-        if (canRunNewVideo && this.shouldInfer('objects') && nowMs - this.lastObjectTs > 120) {
-          this.lastObjectTs = nowMs;
-          this.lastObjectResult = this.timedDetect(() => this.models.objects.detectForVideo(mpInput, ts));
-        }
-        const dets = this.lastObjectResult?.detections || [];
-        newSummary.objectCount = dets.length;
-        for (const d of dets) {
-          const cat = d.categories?.[0];
-          const label = cat ? translateCategory(cat.categoryName) : 'objeto';
-          const pct = cat ? Math.round(cat.score * 100) : 0;
-          if (newSummary.objectLabels.length < 4) {
-            newSummary.objectLabels.push(`${label} ${pct}%`);
-          }
-          const bb = d.boundingBox;
-          if (!bb) continue;
-          const x = rect.drawX + (bb.originX / src.width) * rect.drawW;
-          const y = rect.drawY + (bb.originY / src.height) * rect.drawH;
-          const w = (bb.width / src.width) * rect.drawW;
-          const h = (bb.height / src.height) * rect.drawH;
-
-          ctx.save();
-          ctx.strokeStyle = theme.objectBox;
-          ctx.lineWidth = Math.max(1.8, lw * 0.85);
-          ctx.beginPath();
-          ctx.roundRect(x, y, w, h, 8);
-          ctx.stroke();
-          ctx.restore();
-
-          if (this.settings.showLabels) {
-            this.drawTextUnmirrored(
-              `${label} ${pct}%`,
-              x + w / 2,
-              Math.max(14, y - 12),
-              'rgba(120, 53, 15, 0.88)',
-              '#fef3c7',
-              11
-            );
-          }
-        }
-      }
-
-      // 3. Pose Tracking (33 points + skeleton + One-Euro stabilization)
+      // 2. Pose Tracking (33 points + skeleton + One-Euro stabilization)
       if (this.settings.pose && this.models.pose) {
+        let poseInferred = false;
         if ((canRunNewVideo && this.shouldInfer('pose')) || !this.lastPoseResult) {
-          this.lastPoseResult = this.timedDetect(() => this.models.pose.detectForVideo(mpInput, ts));
+          poseInferred = true;
+          this.lastPoseResult = this.timedDetect(
+            'pose',
+            () => this.models.pose.detectForVideo(this.poseInput, ts),
+            this.lastPoseResult
+          );
         }
         const rawPoses = this.lastPoseResult?.landmarks || [];
         const tSec = nowMs / 1000;
-        const poses = rawPoses.map((lm, i) =>
-          this.pose2DSmoothers[i] ? this.pose2DSmoothers[i].filter(lm, tSec) : lm
-        );
+        let poses;
         if (rawPoses.length === 0) {
           this.pose2DSmoothers.forEach((s) => s.reset());
+          this.cachedPoseSmoothed = null;
+          this.cachedPoseRawRef = null;
+          poses = rawPoses;
+        } else if (poseInferred || this.cachedPoseRawRef !== rawPoses || !this.cachedPoseSmoothed) {
+          // One-Euro só avança quando há inferência nova (re-filtrar o mesmo
+          // ponto a cada RAF distorce a estimativa de velocidade).
+          poses = rawPoses.map((lm, i) =>
+            this.pose2DSmoothers[i] ? this.pose2DSmoothers[i].filter(lm, tSec) : lm
+          );
+          this.cachedPoseSmoothed = poses;
+          this.cachedPoseRawRef = rawPoses;
+        } else {
+          poses = this.cachedPoseSmoothed;
         }
         newSummary.poseCount = poses.length;
         for (const lm of poses) {
           if (!newSummary.poseHint) newSummary.poseHint = this.analyzePoseHint(lm);
           if (this.settings.showSkeleton) {
-            this.drawConnections(lm, POSE_CONNECTIONS, rect, theme.poseBone, lw * 1.25);
+            this.drawConnections(lm, POSE_CONNECTIONS, rect, theme.poseBone, lw * 1.25, true);
             if (this.settings.showJoints) {
               this.drawJoints(lm, rect, theme.poseJoint, jointR);
             }
@@ -957,18 +1070,38 @@ export class CelCamTracker {
         }
       }
 
-      // 4. Hand Tracking (21 points x 2 + gestures + One-Euro stabilization)
+      // 3. Hand Tracking (21 points x 2 + gestures + One-Euro stabilization)
       if (this.settings.hands && this.models.hands) {
+        let handsInferred = false;
         if ((canRunNewVideo && this.shouldInfer('hands')) || !this.lastHandResult) {
-          this.lastHandResult = this.timedDetect(() => this.models.hands.detectForVideo(mpInput, ts));
+          handsInferred = true;
+          this.lastHandResult = this.timedDetect(
+            'hands',
+            () => this.models.hands.detectForVideo(this.detailInput, ts),
+            this.lastHandResult
+          );
         }
         const rawHands = this.lastHandResult?.landmarks || [];
         const tSec = nowMs / 1000;
-        const hands = rawHands.map((lm, i) =>
-          this.hand2DSmoothers[i] ? this.hand2DSmoothers[i].filter(lm, tSec) : lm
-        );
+        let hands;
         if (rawHands.length === 0) {
-          this.hand2DSmoothers.forEach((s) => s.reset());
+          Object.values(this.handSmoothersByKey).forEach((s) => s.reset());
+          this.cachedHandSmoothed = null;
+          hands = rawHands;
+        } else if (handsInferred || !this.cachedHandSmoothed) {
+          // Suavização só na inferência nova, indexada pela mão (Left/Right)
+          // e não pela ordem de detecção — evita "troca de identidade"
+          // quando uma mão sai de cena e a outra herda o estado dela.
+          hands = rawHands.map((lm, i) => {
+            const side = this.lastHandResult?.handedness?.[i]?.[0]?.categoryName || `idx${i}`;
+            if (!this.handSmoothersByKey[side]) {
+              this.handSmoothersByKey[side] = new LandmarkListSmoother({ minCutoff: 2.8, beta: 0.6 });
+            }
+            return this.handSmoothersByKey[side].filter(lm, tSec);
+          });
+          this.cachedHandSmoothed = hands;
+        } else {
+          hands = this.cachedHandSmoothed;
         }
         newSummary.handCount = hands.length;
         for (let i = 0; i < hands.length; i++) {
@@ -997,7 +1130,7 @@ export class CelCamTracker {
         }
       }
 
-      // 5. Face Tracking (478 points + iris + expressions)
+      // 4. Face Tracking (478 points + iris + expressions)
       if (this.settings.face && this.models.face) {
         if (!this.faceTessellationConns && FaceLandmarker.FACE_LANDMARKS_TESSELATION) {
           this.faceTessellationConns = FaceLandmarker.FACE_LANDMARKS_TESSELATION.map((c) => [c.start, c.end]);
@@ -1016,7 +1149,11 @@ export class CelCamTracker {
         }
 
         if ((canRunNewVideo && this.shouldInfer('face')) || !this.lastFaceResult) {
-          this.lastFaceResult = this.timedDetect(() => this.models.face.detectForVideo(mpInput, ts));
+          this.lastFaceResult = this.timedDetect(
+            'face',
+            () => this.models.face.detectForVideo(this.detailInput, ts),
+            this.lastFaceResult
+          );
         }
         const faces = this.lastFaceResult?.faceLandmarks || [];
         newSummary.faceCount = faces.length;
@@ -1051,6 +1188,56 @@ export class CelCamTracker {
           }
         }
       }
+      // 5. Object Detection (por último: é o secundário mais pesado; plano por tempo + throttle 120ms)
+      if (this.settings.objects && this.models.objects) {
+        if (canRunNewVideo && this.shouldInfer('objects') && nowMs - this.lastObjectTs > 120) {
+          this.lastObjectTs = nowMs;
+          this.lastObjectResult = this.timedDetect(
+            'objects',
+            () => this.models.objects.detectForVideo(this.detailInput, ts),
+            this.lastObjectResult
+          );
+        }
+        const dets = this.lastObjectResult?.detections || [];
+        newSummary.objectCount = dets.length;
+        for (const d of dets) {
+          const cat = d.categories?.[0];
+          const label = cat ? translateCategory(cat.categoryName) : 'objeto';
+          const pct = cat ? Math.round(cat.score * 100) : 0;
+          if (newSummary.objectLabels.length < 4) {
+            newSummary.objectLabels.push(`${label} ${pct}%`);
+          }
+          const bb = d.boundingBox;
+          if (!bb) continue;
+          const x = rect.drawX + (bb.originX / inferW) * rect.drawW;
+          const y = rect.drawY + (bb.originY / inferH) * rect.drawH;
+          const w = (bb.width / inferW) * rect.drawW;
+          const h = (bb.height / inferH) * rect.drawH;
+
+          ctx.save();
+          ctx.strokeStyle = theme.objectBox;
+          ctx.lineWidth = Math.max(1.8, lw * 0.85);
+          ctx.beginPath();
+          ctx.roundRect(x, y, w, h, 8);
+          ctx.stroke();
+          ctx.restore();
+
+          if (this.settings.showLabels) {
+            this.drawTextUnmirrored(
+              `${label} ${pct}%`,
+              x + w / 2,
+              Math.max(14, y - 12),
+              'rgba(120, 53, 15, 0.88)',
+              '#fef3c7',
+              11
+            );
+          }
+        }
+      }
+
+
+      newSummary.lastError = this.inferErrorMsg || '';
+      this.inferErrorMsg = '';
       this.lastFrameError = '';
     } catch (err) {
       this.lastFrameError = err?.message || String(err);
@@ -1059,9 +1246,12 @@ export class CelCamTracker {
     }
 
     ctx.restore();
+    this.hasDrawn = true;
+    this.drawDirty = false;
 
     // Emit live 3D world landmarks (+ optional face head pose) to Blender-style 3D Studio viewer
     if (
+      this.poseDataEnabled &&
       canRunNewVideo &&
       (this.lastPoseResult?.worldLandmarks?.[0] ||
         this.lastHandResult?.worldLandmarks?.length ||

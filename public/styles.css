@@ -397,6 +397,41 @@ button, select, input {
   50% { opacity: 0.45; transform: scale(0.85); }
 }
 
+/* Métricas em tempo real (canto inferior esquerdo do vídeo) */
+.hud-metrics {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.hm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(7, 10, 18, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: border-color 0.3s ease, color 0.3s ease;
+}
+
+.hm-chip.hm-fps { color: #a5f3fc; border-color: rgba(34, 211, 238, 0.35); }
+.hm-chip.hm-lat { color: #c4b5fd; border-color: rgba(139, 92, 246, 0.35); }
+.hm-chip.hm-res { color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
+
+/* Estados de alerta: FPS caindo ou IA pesada */
+.hm-chip.warn { color: #fde68a; border-color: rgba(245, 158, 11, 0.55); }
+.hm-chip.bad { color: #fda4af; border-color: rgba(244, 63, 94, 0.6); }
+
 /* Waiting permission overlay inside viewport */
 .waiting-overlay {
   position: absolute;
@@ -889,6 +924,8 @@ button, select, input {
 .thud-chip.face { border-color: rgba(192, 132, 252, 0.5); color: #e9d5ff; }
 .thud-chip.objects { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
 .thud-chip.motion { border-color: rgba(251, 113, 133, 0.5); color: #fecdd3; }
+.thud-chip.perf-warn { border-color: rgba(251, 191, 36, 0.55); color: #fde68a; }
+.thud-chip.perf-critical { border-color: rgba(251, 113, 133, 0.65); color: #fecdd3; }
 
 /* Tracking Control Panel */
 .tracking-panel {

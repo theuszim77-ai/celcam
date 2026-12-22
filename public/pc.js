@@ -203,11 +203,14 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       chips.push(`<span class="thud-chip motion">⚡ Mov: ${summary.motionPercent}%</span>`);
     }
     if (summary.trackingFps > 0) {
-      chips.push(`<span class="thud-chip">FPS IA: ${summary.trackingFps}</span>`);
+      const fpsState = summary.trackingFps < 15 ? ' perf-warn' : '';
+      chips.push(`<span class="thud-chip${fpsState}" title="Taxa de atualização do overlay de tracking">Overlay: ${summary.trackingFps} FPS</span>`);
     }
     const inferShown = summary.inferPoseMs > 0 ? summary.inferPoseMs : summary.inferMs;
     if (inferShown > 0) {
-      chips.push(`<span class="thud-chip">IA ~${inferShown}ms</span>`);
+      const inferState = inferShown > 60 ? ' perf-critical' : inferShown > 33 ? ' perf-warn' : '';
+      const inferLabel = summary.inferPoseMs > 0 ? 'Pose' : 'Inferência';
+      chips.push(`<span class="thud-chip${inferState}" title="Tempo médio estimado por inferência"> ${inferLabel}: ~${inferShown} ms</span>`);
     }
     trackingHud.innerHTML = chips.join('');
     trackingHud.classList.remove('hidden');

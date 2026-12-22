@@ -59,21 +59,72 @@
   let mjpegTimer = null;
   let mjpegInFlight = false;
   let iceConfigPromise = null;
-  // Escada adaptativa do MJPEG (AIMD por medição de encode+fetch):
-  // desce rápido se o ciclo médio estoura, sobe devagar se a rede folga.
+  // Escada do modo compatível. A resolução só cai quando o envio comprova
+  // congestionamento real (bufferedAmount do WebSocket); no HTTP puro a
+  // escada fica no nível base, porque o RTT domina e baixar resolução só
+  // pioraria a nitidez sem ganhar fps.
   const MJPEG_LEVELS = [
-    { long: 960, q: 0.68, interval: 50 },
-    { long: 800, q: 0.60, interval: 66 },
-    { long: 640, q: 0.55, interval: 100 },
-    { long: 640, q: 0.45, interval: 150 },
-    { long: 480, q: 0.50, interval: 200 },
+    { long: 1920, q: 0.80, interval: 15 }, // 1080p
+    { long: 1280, q: 0.75, interval: 15 }, // 720p HD (padrão)
+    { long: 1280, q: 0.65, interval: 40 },
+    { long: 960,  q: 0.60, interval: 50 },
+    { long: 800,  q: 0.55, interval: 66 },
+    { long: 640,  q: 0.50, interval: 100 },
   ];
   let mjpegLevel = 1;
   let mjpegWindowFrames = 0;
   let mjpegWindowCycleMs = 0;
   let mjpegGoodWindows = 0;
+  let mjpegBadWindows = 0;
+  let frameWs = null;
+  let frameWsViewers = 0;
+  let frameWsReconnectTimer = null;
   let currentTransport = 'webrtc';
   let wakeLock = null;
+
+  function baseMjpegLevel(res) {
+    return res === '1080p' ? 0 : 1;
+  }
+
+  // WebSocket de frames: conexão única e contínua, sem um round-trip HTTP
+  // por frame. O servidor avisa quantos viewers existem; só transmitimos
+  // por WS quando há alguém do outro lado (senão o MJPEG clássico assume).
+  function connectFrameSocket() {
+    if (frameWs && (frameWs.readyState === WebSocket.OPEN || frameWs.readyState === WebSocket.CONNECTING)) return;
+    let ws;
+    try {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws?role=phone&deviceId=${encodeURIComponent(clientId)}`);
+    } catch { return; }
+    frameWs = ws;
+    ws.onopen = () => { frameWsViewers = 0; };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.t === 'viewers') frameWsViewers = Number(msg.n) || 0;
+      } catch {}
+    };
+    ws.onclose = () => {
+      if (frameWs !== ws) return;
+      frameWs = null;
+      frameWsViewers = 0;
+      if (currentTransport === 'mjpeg' && localStream) {
+        if (frameWsReconnectTimer) clearTimeout(frameWsReconnectTimer);
+        frameWsReconnectTimer = setTimeout(connectFrameSocket, 2000);
+      }
+    };
+    ws.onerror = () => {};
+  }
+
+  function closeFrameSocket() {
+    if (frameWsReconnectTimer) { clearTimeout(frameWsReconnectTimer); frameWsReconnectTimer = null; }
+    if (frameWs) {
+      const ws = frameWs;
+      frameWs = null;
+      frameWsViewers = 0;
+      try { ws.close(); } catch {}
+    }
+  }
 
   const hasCameraApi = Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 
@@ -185,11 +236,12 @@
       mjpegTimer = null;
     }
     mjpegInFlight = false;
+    closeFrameSocket();
   }
 
   function startMjpegLoop(resolution = currentResolution) {
     stopMjpegLoop();
-    // Modo MJPEG: fecha o peer WebRTC para os dois lados concordarem no transporte.
+    // Modo compatível: fecha o peer WebRTC para os dois lados concordarem no transporte.
     if (pc) {
       try { pc.close(); } catch {}
       pc = null;
@@ -198,15 +250,20 @@
     streamModeLabel.textContent = 'Transmitindo (Modo compatível)';
     sendSignal(activePcId || '', 'status', { status: 'streaming', transport: 'mjpeg' }).catch(() => {});
 
-    mjpegLevel = resolution === '1080p' ? 0 : (resolution === '480p' ? 2 : 1);
+    if (resolution !== currentResolution) {
+      applyResolution(resolution).catch(() => {});
+    }
+    mjpegLevel = baseMjpegLevel(resolution);
     mjpegWindowFrames = 0;
     mjpegWindowCycleMs = 0;
     mjpegGoodWindows = 0;
-    const resLongCap = resolution === '1080p' ? 1280 : (resolution === '480p' ? 640 : 960);
+    mjpegBadWindows = 0;
+    const resLongCap = resolution === '1080p' ? 1920 : (resolution === '480p' ? 640 : 1280);
     const ctx = frameCanvas.getContext('2d');
+    connectFrameSocket();
 
     // Loop auto-agendado: o próximo frame só é enfileirado depois que encode+
-    // fetch do anterior terminam (sem overlap e sem tempo morto de setInterval).
+    // envio do anterior terminam (sem overlap e sem fila crescente).
     const tick = () => {
       mjpegTimer = null;
       if (currentTransport !== 'mjpeg' || !localStream) return;
@@ -225,41 +282,79 @@
         frameCanvas.width = cw;
         frameCanvas.height = ch;
       }
+      const wsMode = Boolean(frameWs && frameWs.readyState === WebSocket.OPEN && frameWsViewers > 0);
       const cycleStart = performance.now();
       ctx.drawImage(localVideo, 0, 0, cw, ch);
       frameCanvas.toBlob(async (blob) => {
-        try {
-          if (blob && localStream) {
-            await fetch(`/api/frame?deviceId=${encodeURIComponent(clientId)}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'image/jpeg' },
-              body: blob,
-            });
+        let sentViaWs = false;
+        if (blob) {
+          if (wsMode && frameWs && frameWs.readyState === WebSocket.OPEN) {
+            // Buffer cheio = uplink não segura: descarta este frame (o próximo
+            // já vem) e segue no WS; nunca mistura com HTTP no modo viewer WS.
+            if (frameWs.bufferedAmount < 1024 * 1024) {
+              try { frameWs.send(blob); sentViaWs = true; } catch { sentViaWs = false; }
+            }
+          } else if (localStream) {
+            // Timeout de 5s: sem isto, um POST pendurado deixava
+            // mjpegInFlight=true para sempre e congelava o stream.
+            const ctrl = new AbortController();
+            const kill = setTimeout(() => ctrl.abort(), 5000);
+            try {
+              await fetch(`/api/frame?deviceId=${encodeURIComponent(clientId)}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'image/jpeg' },
+                body: blob,
+                signal: ctrl.signal,
+              });
+            } catch {}
+            finally { clearTimeout(kill); }
           }
-        } catch {}
-        finally {
-          mjpegWindowFrames++;
-          mjpegWindowCycleMs += performance.now() - cycleStart;
-          if (mjpegWindowFrames >= 20) {
-            const avg = mjpegWindowCycleMs / mjpegWindowFrames;
-            if (avg > 170 && mjpegLevel < MJPEG_LEVELS.length - 1) {
-              mjpegLevel++;
+        }
+
+        mjpegWindowFrames++;
+        mjpegWindowCycleMs += performance.now() - cycleStart;
+        if (mjpegWindowFrames >= 12) {
+          const wsActive = frameWs && frameWs.readyState === WebSocket.OPEN && frameWsViewers > 0;
+          if (wsActive) {
+            // Congestão no WS = backlog local de envio (uplink não dá conta).
+            const buffered = frameWs.bufferedAmount;
+            if (buffered > 768 * 1024) {
+              mjpegBadWindows++;
               mjpegGoodWindows = 0;
-            } else if (avg < 100) {
+              if (mjpegBadWindows >= 2 && mjpegLevel < MJPEG_LEVELS.length - 1) {
+                mjpegLevel++;
+                mjpegBadWindows = 0;
+              }
+            } else if (buffered < 96 * 1024) {
               mjpegGoodWindows++;
-              if (mjpegGoodWindows >= 3 && mjpegLevel > 0) {
+              mjpegBadWindows = 0;
+              if (mjpegGoodWindows >= 4 && mjpegLevel > 0) {
                 mjpegLevel--;
                 mjpegGoodWindows = 0;
               }
             } else {
+              mjpegBadWindows = 0;
               mjpegGoodWindows = 0;
             }
-            mjpegWindowFrames = 0;
-            mjpegWindowCycleMs = 0;
+          } else {
+            // HTTP puro: o RTT domina o ciclo; baixar resolução não ganharia
+            // fps, só nitidez. Mantém o nível base e só desce em colapso.
+            const avg = mjpegWindowCycleMs / mjpegWindowFrames;
+            if (avg > 900) {
+              mjpegBadWindows++;
+              if (mjpegBadWindows >= 3 && mjpegLevel < MJPEG_LEVELS.length - 1) {
+                mjpegLevel++;
+                mjpegBadWindows = 0;
+              }
+            } else {
+              mjpegBadWindows = 0;
+            }
           }
-          if (currentTransport === 'mjpeg' && localStream) {
-            mjpegTimer = setTimeout(tick, MJPEG_LEVELS[mjpegLevel].interval);
-          }
+          mjpegWindowFrames = 0;
+          mjpegWindowCycleMs = 0;
+        }
+        if (currentTransport === 'mjpeg' && localStream) {
+          mjpegTimer = setTimeout(tick, MJPEG_LEVELS[mjpegLevel].interval);
         }
       }, 'image/jpeg', level.q);
     };
@@ -293,14 +388,15 @@
     peer.onconnectionstatechange = async () => {
       if (peer !== pc) return;
       if (peer.connectionState === 'connected') {
-        // Tracking prefere fps a resolução: trava bitrate e mantém framerate.
+        // Bitrate alto + equilíbrio resolução/fps (antes 2.5 Mbps com
+        // maintain-framerate entregava 720p borrado em rede instável).
         try {
           for (const sender of peer.getSenders()) {
             if (!sender.track) continue;
             const params = sender.getParameters();
             if (params.encodings && params.encodings[0]) {
-              params.encodings[0].maxBitrate = 2500000;
-              params.degradationPreference = 'maintain-framerate';
+              params.encodings[0].maxBitrate = 6000000;
+              params.degradationPreference = 'balanced';
               await sender.setParameters(params);
             }
           }
@@ -409,10 +505,11 @@
   async function applyResolution(res) {
     currentResolution = res;
     if (currentTransport === 'mjpeg') {
-      mjpegLevel = res === '1080p' ? 0 : (res === '480p' ? 2 : 1);
+      mjpegLevel = baseMjpegLevel(res);
       mjpegWindowFrames = 0;
       mjpegWindowCycleMs = 0;
       mjpegGoodWindows = 0;
+      mjpegBadWindows = 0;
     }
     if (!localStream) return;
     const videoTrack = localStream.getVideoTracks()[0];

@@ -17,6 +17,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   const deviceCountBadge = $('deviceCountBadge');
   const remoteVideo = $('remoteVideo');
   const remoteMjpeg = $('remoteMjpeg');
+  const remoteCanvas = $('remoteCanvas');
   const liveHud = $('liveHud');
   const hudDeviceName = $('hudDeviceName');
   const hudTransport = $('hudTransport');
@@ -125,11 +126,16 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   let activeDeviceName = '';
   let pc = null;
   let pendingCandidates = [];
-  let transportMode = 'idle'; // 'idle' | 'webrtc' | 'mjpeg'
+  let transportMode = 'idle'; // 'idle' | 'webrtc' | 'mjpeg' | 'ws'
   let iceServersPromise = null;
   let iceRestartAttempted = false;
   let mjpegFrameCount = 0;
   let mjpegLoadBound = false;
+  let frameWs = null;
+  let wsFrameCount = 0;
+  let wsPendingFrame = null;
+  let wsDecoding = false;
+  let wsRetryTimer = null;
   let fallbackTimer = null;
   let statsTimer = null;
   let prevFramesDecoded = 0;
@@ -150,6 +156,9 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   };
 
   function getActiveVideoSource() {
+    if (transportMode === 'ws' && remoteCanvas && remoteCanvas.width > 0 && !remoteCanvas.classList.contains('hidden')) {
+      return { el: remoteCanvas, width: remoteCanvas.width, height: remoteCanvas.height, kind: 'canvas', seq: wsFrameCount };
+    }
     if (transportMode === 'mjpeg' && remoteMjpeg && remoteMjpeg.naturalWidth > 0 && !remoteMjpeg.classList.contains('hidden')) {
       return { el: remoteMjpeg, width: remoteMjpeg.naturalWidth, height: remoteMjpeg.naturalHeight, kind: 'img' };
     }
@@ -344,6 +353,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     const transform = `scaleX(${scaleX}) rotate(${rotation}deg)`;
     remoteVideo.style.transform = transform;
     remoteMjpeg.style.transform = transform;
+    if (remoteCanvas) remoteCanvas.style.transform = transform;
     if (trackingCanvas) trackingCanvas.style.transform = transform;
     if (btnMirror) btnMirror.classList.toggle('active', mirrored);
   }
@@ -375,6 +385,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
 
   function resetStreamUI(statusText = 'Aguardando dispositivo') {
     clearTimers();
+    stopFrameViewer();
     if (pc) {
       try { pc.close(); } catch {}
       pc = null;
@@ -387,6 +398,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     remoteVideo.classList.add('hidden');
     remoteMjpeg.src = '';
     remoteMjpeg.classList.add('hidden');
+    if (remoteCanvas) remoteCanvas.classList.add('hidden');
     tracker.clearCanvas();
     if (trackingHud) { trackingHud.classList.add('hidden'); trackingHud.innerHTML = ''; }
 
@@ -536,7 +548,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       const card = document.createElement('div');
       card.className = 'device-card';
 
-      const isCurrent = dev.id === activeDeviceId && (transportMode === 'webrtc' || transportMode === 'mjpeg');
+      const isCurrent = dev.id === activeDeviceId && (transportMode === 'webrtc' || transportMode === 'mjpeg' || transportMode === 'ws');
       const isAwaiting = dev.status === 'awaiting_permission' && dev.id === activeDeviceId;
 
       const btnText = isCurrent
@@ -682,9 +694,175 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     }, 10000);
   }
 
+  // --- Modo compatível: WebSocket (HD, stream contínuo) com MJPEG de reserva ---
+
+  function stopFrameViewer() {
+    if (wsRetryTimer) { clearTimeout(wsRetryTimer); wsRetryTimer = null; }
+    if (frameWs) {
+      const ws = frameWs;
+      frameWs = null;
+      try { ws.close(); } catch {}
+    }
+    wsPendingFrame = null;
+    wsDecoding = false;
+  }
+
+  function pumpWsFrame() {
+    if (wsDecoding || !wsPendingFrame || !remoteCanvas) return;
+    wsDecoding = true;
+    const buf = wsPendingFrame;
+    wsPendingFrame = null;
+    createImageBitmap(new Blob([buf], { type: 'image/jpeg' }))
+      .then((bmp) => {
+        const c = remoteCanvas;
+        if (c.width !== bmp.width || c.height !== bmp.height) {
+          c.width = bmp.width;
+          c.height = bmp.height;
+        }
+        const box = c.parentElement;
+        if (box && box.clientWidth && box.clientHeight) {
+          const boxRatio = box.clientWidth / box.clientHeight;
+          const frameRatio = bmp.width / bmp.height;
+          // Equivalente a object-fit: contain para <canvas>.
+          if (frameRatio > boxRatio) {
+            c.style.width = '100%';
+            c.style.height = 'auto';
+          } else {
+            c.style.height = '100%';
+            c.style.width = 'auto';
+          }
+        }
+        c.getContext('2d').drawImage(bmp, 0, 0);
+        if (bmp.close) bmp.close();
+        wsFrameCount++;
+      })
+      .catch(() => {})
+      .finally(() => {
+        wsDecoding = false;
+        if (wsPendingFrame) pumpWsFrame();
+      });
+  }
+
+  function startMjpegStats(deviceId) {
+    if (statsTimer) clearInterval(statsTimer);
+    let prevCount = mjpegFrameCount;
+    let prevTs = Date.now();
+    let lastSeenCount = prevCount;
+    let lastChangeTs = prevTs;
+    statsTimer = setInterval(() => {
+      if (remoteMjpeg.naturalWidth && statRes) {
+        statRes.textContent = `${remoteMjpeg.naturalWidth}×${remoteMjpeg.naturalHeight}`;
+      }
+      const now = Date.now();
+      if (statFps && now > prevTs) {
+        statFps.textContent = String(Math.round(((mjpegFrameCount - prevCount) * 1000) / (now - prevTs)));
+      }
+      prevCount = mjpegFrameCount;
+      prevTs = now;
+      // Watchdog: multipart sem frame novo há >6s (rede trocou, proxy cortou)
+      // reabre o stream em vez de deixar a imagem congelada.
+      if (mjpegFrameCount !== lastSeenCount) {
+        lastSeenCount = mjpegFrameCount;
+        lastChangeTs = now;
+      } else if (transportMode === 'mjpeg' && activeDeviceId === deviceId && now - lastChangeTs > 6000) {
+        lastChangeTs = now;
+        remoteMjpeg.src = `/api/mjpeg?deviceId=${encodeURIComponent(deviceId)}&t=${Date.now()}`;
+      }
+    }, 1000);
+  }
+
+  function startWsStats() {
+    if (statsTimer) clearInterval(statsTimer);
+    let prevCount = wsFrameCount;
+    let prevTs = Date.now();
+    statsTimer = setInterval(() => {
+      if (remoteCanvas && statRes) statRes.textContent = `${remoteCanvas.width}×${remoteCanvas.height}`;
+      const now = Date.now();
+      if (statFps && now > prevTs) {
+        statFps.textContent = String(Math.round(((wsFrameCount - prevCount) * 1000) / (now - prevTs)));
+      }
+      prevCount = wsFrameCount;
+      prevTs = now;
+    }, 1000);
+  }
+
+  function showCompatUi(transportLabel, modeLabel) {
+    if (waitingOverlay) waitingOverlay.classList.add('hidden');
+    if (idleOverlay) idleOverlay.classList.add('hidden');
+    if (liveHud) liveHud.classList.remove('hidden');
+    if (hudDeviceName) hudDeviceName.textContent = activeDeviceName || 'Celular';
+    if (hudTransport) hudTransport.textContent = transportLabel;
+    if (statStatus) statStatus.textContent = 'Ao vivo';
+    if (statMode) statMode.textContent = modeLabel;
+    applyTransform();
+    setControlsEnabled(true);
+    tracker.preloadEnabledModels().catch(() => {});
+    if (tracker.hasAnyTracking()) tracker.startLoop();
+  }
+
+  function startWsViewer(deviceId) {
+    stopFrameViewer();
+    if (!remoteCanvas) return;
+    let ws;
+    try {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws?role=viewer&deviceId=${encodeURIComponent(deviceId)}`);
+    } catch { return; }
+    frameWs = ws;
+    ws.binaryType = 'arraybuffer';
+
+    ws.onmessage = (ev) => {
+      if (frameWs !== ws || typeof ev.data === 'string') return;
+      wsPendingFrame = ev.data;
+      if (transportMode !== 'ws') {
+        transportMode = 'ws';
+        remoteMjpeg.src = '';
+        remoteMjpeg.classList.add('hidden');
+        remoteCanvas.classList.remove('hidden');
+        showCompatUi('Relay WebSocket (HD)', 'WebSocket Relay');
+        startWsStats();
+      }
+      pumpWsFrame();
+    };
+
+    ws.onclose = () => {
+      if (frameWs !== ws) return;
+      frameWs = null;
+      if (activeDeviceId !== deviceId) return;
+      if (transportMode === 'ws') {
+        // WS caiu no meio do stream: volta para o MJPEG clássico e tenta WS de novo.
+        switchToMjpegImg(deviceId);
+        wsRetryTimer = setTimeout(() => {
+          if (activeDeviceId === deviceId && transportMode === 'mjpeg') startWsViewer(deviceId);
+        }, 8000);
+      } else if (transportMode === 'mjpeg') {
+        // WS fechou sem nunca receber frame (celular em HTTP puro): tenta
+        // de novo com calma; o MJPEG clássico segue rodando como rede de segurança.
+        wsRetryTimer = setTimeout(() => {
+          if (activeDeviceId === deviceId && transportMode === 'mjpeg') startWsViewer(deviceId);
+        }, 15000);
+      }
+    };
+    ws.onerror = () => {};
+  }
+
+  function switchToMjpegImg(deviceId) {
+    if (activeDeviceId !== deviceId) return;
+    transportMode = 'mjpeg';
+    if (remoteCanvas) remoteCanvas.classList.add('hidden');
+    bindMjpegCounter();
+    remoteMjpeg.classList.remove('hidden');
+    remoteMjpeg.src = `/api/mjpeg?deviceId=${encodeURIComponent(deviceId)}&t=${Date.now()}`;
+    if (liveHud) liveHud.classList.remove('hidden');
+    if (hudTransport) hudTransport.textContent = 'Modo compatível (MJPEG)';
+    if (statMode) statMode.textContent = 'MJPEG Relay';
+    applyTransform();
+    startMjpegStats(deviceId);
+  }
+
   function switchToMjpegFallback(deviceId) {
     if (activeDeviceId !== deviceId) return;
-    if (transportMode === 'mjpeg') return;
+    if (transportMode === 'mjpeg' || transportMode === 'ws') return;
 
     transportMode = 'mjpeg';
     if (pc) {
@@ -693,40 +871,20 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     }
     sendSignal(deviceId, 'control', { action: 'start-mjpeg', resolution: selectResolution?.value || '720p' }).catch(() => {});
 
+    // MJPEG clássico já começa como rede de segurança...
     bindMjpegCounter();
     remoteVideo.classList.add('hidden');
+    remoteCanvas.classList.add('hidden');
     remoteMjpeg.src = `/api/mjpeg?deviceId=${encodeURIComponent(deviceId)}&t=${Date.now()}`;
     remoteMjpeg.classList.remove('hidden');
-
-    if (waitingOverlay) waitingOverlay.classList.add('hidden');
-    if (idleOverlay) idleOverlay.classList.add('hidden');
-    if (liveHud) liveHud.classList.remove('hidden');
-    if (hudDeviceName) hudDeviceName.textContent = activeDeviceName || 'Celular';
-    if (hudTransport) hudTransport.textContent = 'Modo compatível (MJPEG)';
-    if (statStatus) statStatus.textContent = 'Ao vivo';
-    if (statMode) statMode.textContent = 'MJPEG Relay';
     if (statFps) statFps.textContent = '—';
+    showCompatUi('Modo compatível (MJPEG)', 'MJPEG Relay');
+    toast('Conectado. Buscando alta resolução...', 'success');
+    startMjpegStats(deviceId);
 
-    applyTransform();
-    setControlsEnabled(true);
-    tracker.preloadEnabledModels().catch(() => {});
-    if (tracker.hasAnyTracking()) tracker.startLoop();
-    toast('Vídeo conectado em modo compatível (MJPEG).', 'success');
-
-    if (statsTimer) clearInterval(statsTimer);
-    let prevMjpegCount = mjpegFrameCount;
-    let prevMjpegTs = Date.now();
-    statsTimer = setInterval(() => {
-      if (remoteMjpeg.naturalWidth && statRes) {
-        statRes.textContent = `${remoteMjpeg.naturalWidth}×${remoteMjpeg.naturalHeight}`;
-      }
-      const now = Date.now();
-      if (statFps && now > prevMjpegTs) {
-        statFps.textContent = String(Math.round(((mjpegFrameCount - prevMjpegCount) * 1000) / (now - prevMjpegTs)));
-      }
-      prevMjpegCount = mjpegFrameCount;
-      prevMjpegTs = now;
-    }, 1000);
+    // ...e em paralelo abre o viewer WS: se o celular mandar frames por lá,
+    // migramos para 720p/1080p com taxa bem maior (sem RTT por frame).
+    startWsViewer(deviceId);
   }
 
   async function handleOffer(msg) {
@@ -742,6 +900,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       return;
     }
 
+    stopFrameViewer();
     if (pc) {
       try { pc.close(); } catch {}
       pc = null;
@@ -794,9 +953,11 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
 
       transportMode = 'webrtc';
       if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+      stopFrameViewer();
 
       remoteMjpeg.src = '';
       remoteMjpeg.classList.add('hidden');
+      if (remoteCanvas) remoteCanvas.classList.add('hidden');
       remoteVideo.srcObject = stream;
       remoteVideo.muted = muted;
       remoteVideo.classList.remove('hidden');
@@ -1065,9 +1226,14 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
 
     if (btnSnapshot) {
       btnSnapshot.addEventListener('click', () => {
-        const src = transportMode === 'mjpeg' ? remoteMjpeg : remoteVideo;
-        const w = transportMode === 'mjpeg' ? remoteMjpeg.naturalWidth : remoteVideo.videoWidth;
-        const h = transportMode === 'mjpeg' ? remoteMjpeg.naturalHeight : remoteVideo.videoHeight;
+        let src, w, h;
+        if (transportMode === 'ws' && remoteCanvas) {
+          src = remoteCanvas; w = remoteCanvas.width; h = remoteCanvas.height;
+        } else if (transportMode === 'mjpeg') {
+          src = remoteMjpeg; w = remoteMjpeg.naturalWidth; h = remoteMjpeg.naturalHeight;
+        } else {
+          src = remoteVideo; w = remoteVideo.videoWidth; h = remoteVideo.videoHeight;
+        }
         if (!w || !h) return;
         snapshotCanvas.width = w;
         snapshotCanvas.height = h;

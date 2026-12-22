@@ -8,6 +8,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const QRCode = require('qrcode');
+const { WebSocketServer, WebSocket } = require('ws');
 
 // Plataformas cloud (ex.: Render) injetam PORT e terminam o TLS na borda:
 // nesse caso escutamos só HTTP na porta da plataforma e dispensamos o
@@ -894,6 +895,119 @@ const httpServer = http.createServer(createRequestHandler(false));
 const httpsServer = ENABLE_HTTPS
   ? https.createServer(ensureTlsCertificate(), createRequestHandler(true))
   : null;
+
+// --- Relay de vídeo por WebSocket ---
+// O MJPEG por HTTP paga um round-trip por frame (celular -> Render -> PC):
+// com RTT de 150-200ms o stream trava em 4-6 fps, mesmo em 720p. O WS
+// mantém uma conexão só e empurra frames em sequência, então a taxa passa
+// a depender só do encode + uplink, não do RTT.
+const frameWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+/** @type {Map<string, WebSocket>} */
+const framePhoneSockets = new Map();
+/** @type {Map<string, Set<WebSocket>>} */
+const frameViewerSockets = new Map();
+const wsFrameStats = { frames: 0, bytes: 0, dropped: 0 };
+const MAX_WS_BUFFER = 1024 * 1024;
+
+function wsViewerCount(deviceId) {
+  return frameViewerSockets.get(deviceId)?.size || 0;
+}
+
+function notifyViewerCount(deviceId) {
+  const phone = framePhoneSockets.get(deviceId);
+  if (!phone || phone.readyState !== WebSocket.OPEN) return;
+  try {
+    phone.send(JSON.stringify({ t: 'viewers', n: wsViewerCount(deviceId) }));
+  } catch {}
+}
+
+frameWss.on('connection', (ws) => {
+  const role = ws.celcamRole;
+  const deviceId = ws.celcamDeviceId;
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('error', () => {});
+
+  if (role === 'phone') {
+    const prev = framePhoneSockets.get(deviceId);
+    if (prev && prev !== ws) {
+      try { prev.close(4000, 'substituído'); } catch {}
+    }
+    framePhoneSockets.set(deviceId, ws);
+    notifyViewerCount(deviceId);
+
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return;
+      const viewers = frameViewerSockets.get(deviceId);
+      if (!viewers || viewers.size === 0) return;
+      for (const viewer of viewers) {
+        if (viewer.readyState !== WebSocket.OPEN) { viewers.delete(viewer); continue; }
+        // Assinante lento perde o frame (o próximo já vem): nunca acumula fila.
+        if (viewer.bufferedAmount > MAX_WS_BUFFER) { wsFrameStats.dropped++; continue; }
+        try { viewer.send(data, { binary: true }); } catch { viewers.delete(viewer); }
+      }
+      wsFrameStats.frames++;
+      wsFrameStats.bytes += data.length;
+    });
+
+    ws.on('close', () => {
+      if (framePhoneSockets.get(deviceId) === ws) framePhoneSockets.delete(deviceId);
+    });
+  } else {
+    let viewers = frameViewerSockets.get(deviceId);
+    if (!viewers) { viewers = new Set(); frameViewerSockets.set(deviceId, viewers); }
+    viewers.add(ws);
+    notifyViewerCount(deviceId);
+
+    ws.on('close', () => {
+      const set = frameViewerSockets.get(deviceId);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) frameViewerSockets.delete(deviceId);
+      }
+      notifyViewerCount(deviceId);
+    });
+  }
+});
+
+function attachFrameSockets(server) {
+  server.on('upgrade', (req, socket, head) => {
+    let urlObj;
+    try { urlObj = new URL(req.url, 'http://localhost'); } catch { socket.destroy(); return; }
+    if (urlObj.pathname !== '/ws') { socket.destroy(); return; }
+    const deviceId = String(urlObj.searchParams.get('deviceId') || '').slice(0, 64);
+    const role = urlObj.searchParams.get('role') === 'phone' ? 'phone' : 'viewer';
+    if (!deviceId) { socket.destroy(); return; }
+    frameWss.handleUpgrade(req, socket, head, (ws) => {
+      ws.celcamRole = role;
+      ws.celcamDeviceId = deviceId;
+      frameWss.emit('connection', ws, req);
+    });
+  });
+}
+
+attachFrameSockets(httpServer);
+if (httpsServer) attachFrameSockets(httpsServer);
+
+// Ping periódico: proxies (Render incluso) derrubam WS ocioso.
+setInterval(() => {
+  for (const ws of frameWss.clients) {
+    if (!ws.isAlive) { try { ws.terminate(); } catch {} continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 30000).unref();
+
+setInterval(() => {
+  if (wsFrameStats.frames > 0) {
+    const fps = wsFrameStats.frames / 10;
+    const kbps = Math.round((wsFrameStats.bytes * 8) / 10 / 1000);
+    console.log(`[WS] ${fps.toFixed(1)} fps · ${kbps} kbps relay · drops ${wsFrameStats.dropped}`);
+    wsFrameStats.frames = 0;
+    wsFrameStats.bytes = 0;
+    wsFrameStats.dropped = 0;
+  }
+}, 10000).unref();
 
 httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
   const ip = getPrimaryIp();

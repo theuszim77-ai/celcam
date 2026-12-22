@@ -161,7 +161,7 @@ export class CelCamTracker {
   constructor(opts = {}) {
     this.canvas = opts.canvas;
     this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
-    this.getSource = opts.getSource; // () => ({ el, width, height, kind: 'video'|'img'|null })
+    this.getSource = opts.getSource; // () => ({ el, width, height, kind: 'video'|'img'|'canvas', seq? })
     this.isMirrored = opts.isMirrored || (() => false);
     this.onStats = opts.onStats || (() => {});
     this.onStatus = opts.onStatus || (() => {});
@@ -216,6 +216,7 @@ export class CelCamTracker {
     this.fingerprintCtx = this.fingerprintCanvas.getContext('2d', { willReadFrequently: true });
     this.lastSourceKey = '';
     this.lastInferRoundTs = 0;
+    this.lastCanvasSeq = -1;
     this.hasDrawn = false;
     this.drawDirty = true;
     this.cachedPoseSmoothed = null;
@@ -897,6 +898,10 @@ export class CelCamTracker {
         this.lastSourceKey = fpKey;
         this.lastInferRoundTs = nowEarly;
       }
+    } else if (src.kind === 'canvas') {
+      // Frame novo do relay WebSocket = seq incrementado pelo pc.js.
+      isNewSourceFrame = src.seq !== this.lastCanvasSeq;
+      if (isNewSourceFrame) this.lastCanvasSeq = src.seq;
     } else {
       isNewSourceFrame = true;
     }

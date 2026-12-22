@@ -19,6 +19,10 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   const remoteMjpeg = $('remoteMjpeg');
   const remoteCanvas = $('remoteCanvas');
   const liveHud = $('liveHud');
+  const hudMetrics = $('hudMetrics');
+  const hmFps = $('hmFps');
+  const hmLat = $('hmLat');
+  const hmRes = $('hmRes');
   const hudDeviceName = $('hudDeviceName');
   const hudTransport = $('hudTransport');
   const idleOverlay = $('idleOverlay');
@@ -95,6 +99,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   const chkShowLabels = $('chkShowLabels');
   const selectSkeletonTheme = $('selectSkeletonTheme');
   const rangeSkeletonWidth = $('rangeSkeletonWidth');
+  const rangeSkeletonWidthValue = $('rangeSkeletonWidthValue');
 
   // 3D Studio (Blender-style) UI elements
   const workspaceSplit = $('workspaceSplit');
@@ -140,6 +145,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
   let statsTimer = null;
   let prevFramesDecoded = 0;
   let prevStatsTs = 0;
+  const hudMetricState = { fps: null, width: 0, height: 0, inferMs: null };
 
   let mirrored = false;
   let rotation = 0;
@@ -168,7 +174,34 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     return null;
   }
 
+  function updateHudMetrics(patch = {}) {
+    Object.assign(hudMetricState, patch);
+    if (!hudMetrics) return;
+    if (hmFps) {
+      hmFps.textContent = Number.isFinite(hudMetricState.fps)
+        ? `⏱ Vídeo ${hudMetricState.fps} fps`
+        : '⏱ Vídeo — fps';
+      hmFps.classList.toggle('warn', Number.isFinite(hudMetricState.fps) && hudMetricState.fps < 15);
+      hmFps.classList.toggle('bad', Number.isFinite(hudMetricState.fps) && hudMetricState.fps < 8);
+    }
+    if (hmRes) {
+      hmRes.textContent = hudMetricState.width > 0 && hudMetricState.height > 0
+        ? `⛶ ${hudMetricState.width}×${hudMetricState.height}`
+        : '⛶ —';
+    }
+    if (hmLat) {
+      const latency = hudMetricState.inferMs;
+      hmLat.textContent = Number.isFinite(latency) && latency > 0
+        ? `🧠 IA ~${latency} ms`
+        : '🧠 IA inativa';
+      hmLat.classList.toggle('warn', Number.isFinite(latency) && latency > 33);
+      hmLat.classList.toggle('bad', Number.isFinite(latency) && latency > 60);
+    }
+  }
+
   function renderTrackingHud(summary, active) {
+    const inferShown = summary.inferPoseMs > 0 ? summary.inferPoseMs : summary.inferMs;
+    updateHudMetrics({ inferMs: active && inferShown > 0 ? inferShown : null });
     if (!trackingHud) return;
     if (!active) {
       trackingHud.classList.add('hidden');
@@ -206,7 +239,6 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       const fpsState = summary.trackingFps < 15 ? ' perf-warn' : '';
       chips.push(`<span class="thud-chip${fpsState}" title="Taxa de atualização do overlay de tracking">Overlay: ${summary.trackingFps} FPS</span>`);
     }
-    const inferShown = summary.inferPoseMs > 0 ? summary.inferPoseMs : summary.inferMs;
     if (inferShown > 0) {
       const inferState = inferShown > 60 ? ' perf-critical' : inferShown > 33 ? ' perf-warn' : '';
       const inferLabel = summary.inferPoseMs > 0 ? 'Pose' : 'Inferência';
@@ -235,6 +267,9 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (chkShowLabels) chkShowLabels.checked = Boolean(s.showLabels);
     if (selectSkeletonTheme) selectSkeletonTheme.value = s.colorTheme || 'neon';
     if (rangeSkeletonWidth) rangeSkeletonWidth.value = String(s.thickness || 2.5);
+    if (rangeSkeletonWidthValue) {
+      rangeSkeletonWidthValue.textContent = `${Number(s.thickness || 2.5).toLocaleString('pt-BR')} px`;
+    }
     if (selectPoseQuality) selectPoseQuality.value = s.poseQuality || 'full';
     if (btnStudio3DEnableHands) btnStudio3DEnableHands.classList.toggle('active', Boolean(s.hands));
 
@@ -404,6 +439,8 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (remoteCanvas) remoteCanvas.classList.add('hidden');
     tracker.clearCanvas();
     if (trackingHud) { trackingHud.classList.add('hidden'); trackingHud.innerHTML = ''; }
+    if (hudMetrics) hudMetrics.classList.add('hidden');
+    updateHudMetrics({ fps: null, width: 0, height: 0, inferMs: null });
 
     if (liveHud) liveHud.classList.add('hidden');
     if (waitingOverlay) waitingOverlay.classList.add('hidden');
@@ -756,9 +793,15 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       if (remoteMjpeg.naturalWidth && statRes) {
         statRes.textContent = `${remoteMjpeg.naturalWidth}×${remoteMjpeg.naturalHeight}`;
       }
+      updateHudMetrics({
+        width: remoteMjpeg.naturalWidth || 0,
+        height: remoteMjpeg.naturalHeight || 0,
+      });
       const now = Date.now();
       if (statFps && now > prevTs) {
-        statFps.textContent = String(Math.round(((mjpegFrameCount - prevCount) * 1000) / (now - prevTs)));
+        const fps = Math.round(((mjpegFrameCount - prevCount) * 1000) / (now - prevTs));
+        statFps.textContent = String(fps);
+        updateHudMetrics({ fps });
       }
       prevCount = mjpegFrameCount;
       prevTs = now;
@@ -780,9 +823,12 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     let prevTs = Date.now();
     statsTimer = setInterval(() => {
       if (remoteCanvas && statRes) statRes.textContent = `${remoteCanvas.width}×${remoteCanvas.height}`;
+      updateHudMetrics({ width: remoteCanvas?.width || 0, height: remoteCanvas?.height || 0 });
       const now = Date.now();
       if (statFps && now > prevTs) {
-        statFps.textContent = String(Math.round(((wsFrameCount - prevCount) * 1000) / (now - prevTs)));
+        const fps = Math.round(((wsFrameCount - prevCount) * 1000) / (now - prevTs));
+        statFps.textContent = String(fps);
+        updateHudMetrics({ fps });
       }
       prevCount = wsFrameCount;
       prevTs = now;
@@ -793,6 +839,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (waitingOverlay) waitingOverlay.classList.add('hidden');
     if (idleOverlay) idleOverlay.classList.add('hidden');
     if (liveHud) liveHud.classList.remove('hidden');
+    if (hudMetrics) hudMetrics.classList.remove('hidden');
     if (hudDeviceName) hudDeviceName.textContent = activeDeviceName || 'Celular';
     if (hudTransport) hudTransport.textContent = transportLabel;
     if (statStatus) statStatus.textContent = 'Ao vivo';
@@ -969,6 +1016,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       if (waitingOverlay) waitingOverlay.classList.add('hidden');
       if (idleOverlay) idleOverlay.classList.add('hidden');
       if (liveHud) liveHud.classList.remove('hidden');
+      if (hudMetrics) hudMetrics.classList.remove('hidden');
       if (hudDeviceName) hudDeviceName.textContent = activeDeviceName || 'Celular';
       if (hudTransport) hudTransport.textContent = 'WebRTC P2P';
       if (statStatus) statStatus.textContent = 'Ao vivo';
@@ -1019,6 +1067,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       if (remoteVideo.videoWidth && statRes) {
         statRes.textContent = `${remoteVideo.videoWidth}×${remoteVideo.videoHeight}`;
       }
+      updateHudMetrics({ width: remoteVideo.videoWidth || 0, height: remoteVideo.videoHeight || 0 });
       try {
         const stats = await peer.getStats();
         stats.forEach((report) => {
@@ -1029,7 +1078,9 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
               const dt = (now - prevStatsTs) / 1000;
               const fps = Math.max(0, Math.round((frames - prevFramesDecoded) / dt));
               if (statFps && frames >= prevFramesDecoded) {
-                statFps.textContent = String(report.framesPerSecond ? Math.round(report.framesPerSecond) : fps);
+                const videoFps = report.framesPerSecond ? Math.round(report.framesPerSecond) : fps;
+                statFps.textContent = String(videoFps);
+                updateHudMetrics({ fps: videoFps });
               }
             }
             prevFramesDecoded = frames;
@@ -1293,9 +1344,11 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (btnToggleTrackingPanel && trackingPanel) {
       btnToggleTrackingPanel.addEventListener('click', () => {
         trackingPanel.classList.toggle('hidden');
+        const expanded = !trackingPanel.classList.contains('hidden');
+        btnToggleTrackingPanel.setAttribute('aria-expanded', String(expanded));
         btnToggleTrackingPanel.classList.toggle(
           'active',
-          !trackingPanel.classList.contains('hidden') || tracker.hasAnyTracking()
+          expanded || tracker.hasAnyTracking()
         );
       });
     }
@@ -1305,14 +1358,12 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
         const cur = tracker.getSettings();
         const hasSkelTracker = Boolean(cur.pose || cur.hands || cur.face);
         if (!hasSkelTracker) {
-          // One-click activation: turns on body + hands + face + skeleton immediately!
+          // Start with the lightest useful mode; let the user add hands/face.
           tracker.applyBulkSettings({
             pose: true,
-            hands: true,
-            face: true,
             showSkeleton: true,
           });
-          toast('Ativando esqueleto (Corpo + Mãos + Rosto)...', 'info');
+          toast('Tracking corporal ativado. Você pode adicionar mãos e rosto no painel.', 'info');
         } else {
           const next = !cur.showSkeleton;
           tracker.updateSetting('showSkeleton', next);
@@ -1369,9 +1420,11 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       );
     }
     if (rangeSkeletonWidth) {
-      rangeSkeletonWidth.addEventListener('input', () =>
-        tracker.updateSetting('thickness', Number(rangeSkeletonWidth.value))
-      );
+      rangeSkeletonWidth.addEventListener('input', () => {
+        const value = Number(rangeSkeletonWidth.value);
+        if (rangeSkeletonWidthValue) rangeSkeletonWidthValue.textContent = `${value.toLocaleString('pt-BR')} px`;
+        tracker.updateSetting('thickness', value);
+      });
     }
     if (selectPoseQuality) {
       selectPoseQuality.addEventListener('change', () => {

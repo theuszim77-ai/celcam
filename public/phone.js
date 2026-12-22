@@ -53,7 +53,7 @@
   let pc = null;
   let pendingCandidates = [];
   let facingMode = 'environment';
-  let currentResolution = '720p';
+  let currentResolution = '1080p';
   let audioEnabled = false;
   let torchOn = false;
   let mjpegTimer = null;
@@ -64,10 +64,10 @@
   // escada fica no nível base, porque o RTT domina e baixar resolução só
   // pioraria a nitidez sem ganhar fps.
   const MJPEG_LEVELS = [
-    { long: 1920, q: 0.80, interval: 15 }, // 1080p
-    { long: 1280, q: 0.75, interval: 15 }, // 720p HD (padrão)
-    { long: 1280, q: 0.65, interval: 40 },
-    { long: 960,  q: 0.60, interval: 50 },
+    { long: 1920, q: 0.85, interval: 15 }, // 1080p
+    { long: 1280, q: 0.82, interval: 15 }, // 720p HD (padrão)
+    { long: 1280, q: 0.70, interval: 40 },
+    { long: 960,  q: 0.62, interval: 50 },
     { long: 800,  q: 0.55, interval: 66 },
     { long: 640,  q: 0.50, interval: 100 },
   ];
@@ -388,19 +388,7 @@
     peer.onconnectionstatechange = async () => {
       if (peer !== pc) return;
       if (peer.connectionState === 'connected') {
-        // Bitrate alto + equilíbrio resolução/fps (antes 2.5 Mbps com
-        // maintain-framerate entregava 720p borrado em rede instável).
-        try {
-          for (const sender of peer.getSenders()) {
-            if (!sender.track) continue;
-            const params = sender.getParameters();
-            if (params.encodings && params.encodings[0]) {
-              params.encodings[0].maxBitrate = 6000000;
-              params.degradationPreference = 'balanced';
-              await sender.setParameters(params);
-            }
-          }
-        } catch {}
+        await applyVideoSenderQuality(peer);
         streamModeLabel.textContent = 'Transmitindo ao vivo (WebRTC)';
         sendSignal('', 'status', { status: 'streaming', transport: 'webrtc' }).catch(() => {});
       } else if (peer.connectionState === 'failed') {
@@ -412,6 +400,25 @@
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
     await sendSignal(targetPcId, 'offer', { sdp: peer.localDescription });
+  }
+
+  async function applyVideoSenderQuality(peer = pc) {
+    if (!peer || peer !== pc) return;
+    const sender = peer.getSenders().find((item) => item.track?.kind === 'video');
+    if (!sender) return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings?.length) return;
+      // These are ceilings, not forced bandwidth. Let the encoder adapt FPS
+      // under congestion while preferring to preserve the requested detail.
+      const limits = { '480p': 3000000, '720p': 7000000, '1080p': 12000000 };
+      params.encodings[0].maxBitrate = limits[currentResolution] || limits['720p'];
+      params.encodings[0].maxFramerate = 30;
+      params.degradationPreference = 'maintain-resolution';
+      await sender.setParameters(params);
+    } catch (err) {
+      console.debug('Parâmetros avançados de qualidade não suportados:', err);
+    }
   }
 
   async function startCameraCapture(withAudio = false, res = currentResolution, facing = facingMode) {
@@ -519,6 +526,9 @@
     try {
       await videoTrack.applyConstraints({ width: { ideal: w }, height: { ideal: h } });
     } catch {}
+    if (currentTransport === 'webrtc') {
+      await applyVideoSenderQuality();
+    }
   }
 
   async function toggleTorch(desiredState = null) {
@@ -685,7 +695,7 @@
     if (!req) return;
 
     try {
-      currentResolution = req.options?.resolution || '720p';
+      currentResolution = req.options?.resolution || '1080p';
       facingMode = req.options?.facingMode || 'environment';
       await startCameraCapture(withAudio, currentResolution, facingMode);
 

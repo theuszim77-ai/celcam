@@ -15,7 +15,7 @@ const DEFAULT_SETTINGS = {
   face: false,
   objects: false,
   motion: false,
-  poseQuality: 'lite', // 'lite' (rápido, padrão) | 'full' (alta precisão)
+  poseQuality: 'full', // 'full' (padrão: 33 pts precisos) | 'lite' (emergência)
   showSkeleton: true,
   skeletonOnly: false,
   showJoints: true,
@@ -200,8 +200,8 @@ export class CelCamTracker {
     this.faceIrisConns = null;
 
     // Intermediate canvases so MJPEG <img> always works reliably with MediaPipe
-    // WebGL, and so inference runs on reduced inputs (640px pose / 960px detalhe)
-    // instead of re-uploading the full-res frame to every model.
+    // WebGL, and so all models share a capped 960px input instead of uploading
+    // full-resolution frames repeatedly on the main thread.
     this.inputCanvas = document.createElement('canvas');
     this.inputCtx = this.inputCanvas.getContext('2d');
     this.detailCanvas = document.createElement('canvas');
@@ -226,14 +226,16 @@ export class CelCamTracker {
     this.poseDataEnabled = false;
     this.inferErrorMsg = '';
 
-    // One-Euro smoothers: cutoff maior = menos atraso percebido (mais snappy)
+    // One-Euro smoothers: cutoff maior = menos atraso percebido (mais snappy).
+    // Pose com beta maior acompanha movimento rápido; mãos com cutoff maior
+    // porque dedos mudam direção o tempo todo.
     this.pose2DSmoothers = [
-      new LandmarkListSmoother({ minCutoff: 2.4, beta: 0.5 }),
-      new LandmarkListSmoother({ minCutoff: 2.4, beta: 0.5 }),
+      new LandmarkListSmoother({ minCutoff: 1.8, beta: 0.9 }),
+      new LandmarkListSmoother({ minCutoff: 1.8, beta: 0.9 }),
     ];
     this.hand2DSmoothers = [
-      new LandmarkListSmoother({ minCutoff: 2.8, beta: 0.6 }),
-      new LandmarkListSmoother({ minCutoff: 2.8, beta: 0.6 }),
+      new LandmarkListSmoother({ minCutoff: 3.2, beta: 0.9 }),
+      new LandmarkListSmoother({ minCutoff: 3.2, beta: 0.9 }),
     ];
     // Escalonamento de inferência (perf): com vários modelos ativos, nem tudo
     // roda a cada frame — pose é prioridade, mãos/rosto/objetos alternam.
@@ -782,8 +784,10 @@ export class CelCamTracker {
       for (const k of active) plan[k] = true;
     } else {
       if (active.includes('pose')) {
+        // Intervalo adaptativo com piso: mesmo lento, a pose nunca espera
+        // mais que 100ms (o esqueleto não pode "pescar" parado).
         const emaPose = this.inferEmaByModel.pose || 0;
-        const poseInterval = emaPose > 60 ? 100 : emaPose > 35 ? 66 : 0;
+        const poseInterval = emaPose > 75 ? 100 : emaPose > 45 ? 66 : 0;
         plan.pose = nowMs - this.lastInferTs.pose >= poseInterval;
       }
       const intervals = { hands: 70, face: 120, objects: 220 };
@@ -916,8 +920,9 @@ export class CelCamTracker {
       return;
     }
 
-    // Entradas reduzidas compartilhadas: pose 640px, detalhe 960px (lado maior).
-    this.poseInput = this.prepareInferInput(src, this.inputCanvas, this.inputCtx, 640);
+    // Cap at 960px: retains useful detail while avoiding a large GPU/CPU spike
+    // from 1080p camera input when Full pose and secondary models are enabled.
+    this.poseInput = this.prepareInferInput(src, this.inputCanvas, this.inputCtx, 960);
     this.detailInput = this.prepareInferInput(src, this.detailCanvas, this.detailCtx, 960);
     const inferW = this.detailInput === src.el ? src.width : this.detailInput.width;
     const inferH = this.detailInput === src.el ? src.height : this.detailInput.height;

@@ -179,11 +179,13 @@ export class Studio3DViewer {
     this.boneMeshes = {};
     this.jointMeshes = {};
     this.chestMesh = null;
+    this.abdomenMesh = null;
     this.pelvisMesh = null;
     this.footMeshes = {};
     this.headGroup = null;
     this.handMeshes = { left: [], right: [] };
     this.handJointMeshes = { left: [], right: [] };
+    this.handPalmMeshes = { left: null, right: null };
     this.resizeObserver = null;
   }
 
@@ -202,8 +204,8 @@ export class Studio3DViewer {
 
     // Blender dark studio viewport
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#282a2e');
-    this.scene.fog = new THREE.Fog('#282a2e', 6.5, 16);
+    this.scene.background = new THREE.Color('#111722');
+    this.scene.fog = new THREE.Fog('#111722', 6.5, 16);
 
     this.camera = new THREE.PerspectiveCamera(40, w / h, 0.05, 50);
     this.camera.position.set(1.35, 1.48, 2.85);
@@ -228,10 +230,10 @@ export class Studio3DViewer {
     this.controls.addEventListener('change', () => { this.dirty = true; });
 
     // 3-point studio lighting
-    const hemi = new THREE.HemisphereLight('#dce6f5', '#2a2c30', 0.8);
+    const hemi = new THREE.HemisphereLight('#f0e9df', '#252c38', 0.9);
     this.scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight('#ffffff', 1.75);
+    const keyLight = new THREE.DirectionalLight('#fff1df', 1.8);
     keyLight.position.set(3, 5, 4);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
@@ -245,16 +247,16 @@ export class Studio3DViewer {
     keyLight.shadow.bias = -0.0005;
     this.scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight('#7cc4ff', 0.95);
+    const rimLight = new THREE.DirectionalLight('#8dc9ff', 0.85);
     rimLight.position.set(-3, 3.2, -3);
     this.scene.add(rimLight);
 
-    const fillLight = new THREE.DirectionalLight('#ffd7a8', 0.4);
+    const fillLight = new THREE.DirectionalLight('#d3b99a', 0.35);
     fillLight.position.set(-2.5, 1.5, 2.5);
     this.scene.add(fillLight);
 
     // Blender grid & floor shadow catcher
-    const grid = new THREE.GridHelper(10, 20, '#5a6069', '#3b3f46');
+    const grid = new THREE.GridHelper(10, 20, '#425064', '#252d3a');
     this.scene.add(grid);
 
     const floorGeo = new THREE.PlaneGeometry(14, 14);
@@ -294,26 +296,19 @@ export class Studio3DViewer {
     this.handsGroup = new THREE.Group();
 
     const clayMat = new THREE.MeshStandardMaterial({
-      color: '#d1d5db',
-      roughness: 0.40,
-      metalness: 0.08,
+      color: '#c8bdb1',
+      roughness: 0.62,
+      metalness: 0.02,
     });
     const armorMat = new THREE.MeshStandardMaterial({
-      color: '#9aa4b2',
-      roughness: 0.36,
-      metalness: 0.22,
+      color: '#a99a8d',
+      roughness: 0.56,
+      metalness: 0.04,
     });
     const jointMat = new THREE.MeshStandardMaterial({
-      color: '#252c38',
-      roughness: 0.32,
-      metalness: 0.52,
-    });
-    const accentMat = new THREE.MeshStandardMaterial({
-      color: '#38bdf8',
-      roughness: 0.22,
-      metalness: 0.4,
-      emissive: '#0284c7',
-      emissiveIntensity: 0.45,
+      color: '#b8aa9e',
+      roughness: 0.58,
+      metalness: 0.03,
     });
     const boneMat = new THREE.MeshStandardMaterial({
       color: '#e2e8f0',
@@ -334,9 +329,13 @@ export class Studio3DViewer {
     // Limb tapered cylinders & Blender octahedral bones
     for (const seg of SEGMENTS) {
       if (seg.kind !== 'boneOnly') {
-        const geo = new THREE.CylinderGeometry(seg.rTop, seg.rBot, 1, 20);
+        const radius = (seg.rTop + seg.rBot) * 0.5;
+        const geo = seg.kind === 'limb'
+          ? new THREE.CapsuleGeometry(0.5, 1, 5, 18)
+          : new THREE.CylinderGeometry(seg.rTop, seg.rBot, 1, 24);
         const mat = seg.kind === 'armor' ? armorMat : clayMat;
         const mesh = new THREE.Mesh(geo, mat);
+        if (seg.kind === 'limb') mesh.userData.capsuleRadius = radius;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         this.mannequinGroup.add(mesh);
@@ -363,29 +362,29 @@ export class Studio3DViewer {
     this.pelvisMesh.receiveShadow = true;
     this.mannequinGroup.add(this.pelvisMesh);
 
-    // Sculpted Ribcage / Chest block (wider at shoulders, narrower at waist)
-    const chestGeo = new THREE.CylinderGeometry(0.165, 0.118, 0.28, 22);
-    chestGeo.scale(1.08, 1.0, 0.68);
+    // Soft anatomical chest and abdomen volumes, instead of a hard robot block.
+    const chestGeo = new THREE.SphereGeometry(1, 28, 20);
     this.chestMesh = new THREE.Mesh(chestGeo, clayMat);
+    this.chestMesh.scale.set(0.18, 0.22, 0.115);
     this.chestMesh.castShadow = true;
     this.chestMesh.receiveShadow = true;
-    // Subtle chest emblem stripe (shows front clearly!)
-    const emblem = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.02, 0.03), accentMat);
-    emblem.position.set(0, 0.06, 0.105);
-    this.chestMesh.add(emblem);
     this.mannequinGroup.add(this.chestMesh);
+    const abdomenGeo = new THREE.SphereGeometry(1, 24, 18);
+    this.abdomenMesh = new THREE.Mesh(abdomenGeo, armorMat);
+    this.abdomenMesh.scale.set(0.125, 0.18, 0.088);
+    this.abdomenMesh.castShadow = true;
+    this.abdomenMesh.receiveShadow = true;
+    this.mannequinGroup.add(this.abdomenMesh);
 
-    // Sculpted flat studio feet
+    // Rounded studio feet with a soft toe and heel, avoiding the blocky robot look.
     for (const side of ['left', 'right']) {
       const fGroup = new THREE.Group();
-      const sole = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.048, 0.21), armorMat);
-      sole.position.set(0, 0, 0.06);
+      const sole = new THREE.Mesh(new THREE.CapsuleGeometry(0.052, 0.12, 5, 16), clayMat);
+      sole.rotation.x = Math.PI / 2;
+      sole.position.set(0, 0, 0.055);
       sole.castShadow = true;
       sole.receiveShadow = true;
-      const heel = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.045, 0.05, 14), jointMat);
-      heel.position.set(0, 0.002, -0.02);
-      heel.castShadow = true;
-      fGroup.add(sole, heel);
+      fGroup.add(sole);
       this.mannequinGroup.add(fGroup);
       this.footMeshes[side] = fGroup;
     }
@@ -398,7 +397,7 @@ export class Studio3DViewer {
       this.jointMeshes[key] = mesh;
     }
 
-    // Sculpted Mannequin Head (skull, jaw, visor, side ear-discs)
+    // Human-readable mannequin face: soft features instead of a robotic visor.
     this.headGroup = new THREE.Group();
     const skullGeo = new THREE.SphereGeometry(0.108, 24, 18);
     skullGeo.scale(0.84, 1.07, 0.96);
@@ -406,11 +405,23 @@ export class Studio3DViewer {
     skull.castShadow = true;
     skull.position.y = 0.042;
 
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.026, 0.048), accentMat);
-    visor.position.set(0, 0.055, 0.082);
-
-    const noseBridge = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.036, 0.035), armorMat);
-    noseBridge.position.set(0, 0.03, 0.095);
+    const eyeWhiteMat = new THREE.MeshStandardMaterial({ color: '#e6e1dc', roughness: 0.42 });
+    const irisMat = new THREE.MeshStandardMaterial({ color: '#435d70', roughness: 0.3, metalness: 0.05 });
+    const mouthMat = new THREE.MeshStandardMaterial({ color: '#755c56', roughness: 0.8 });
+    const eyes = [];
+    for (const x of [-0.038, 0.038]) {
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.016, 16, 12), eyeWhiteMat);
+      eye.scale.set(1.15, 0.72, 0.55);
+      eye.position.set(x, 0.055, 0.086);
+      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.007, 12, 10), irisMat);
+      iris.position.set(x, 0.055, 0.095);
+      eyes.push(eye, iris);
+    }
+    const noseBridge = new THREE.Mesh(new THREE.SphereGeometry(0.018, 14, 10), armorMat);
+    noseBridge.scale.set(0.62, 1.25, 0.75);
+    noseBridge.position.set(0, 0.027, 0.089);
+    const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.004, 0.004), mouthMat);
+    mouth.position.set(0, -0.012, 0.093);
 
     const jaw = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.068, 0.065, 14), armorMat);
     jaw.position.set(0, -0.036, 0.024);
@@ -422,16 +433,17 @@ export class Studio3DViewer {
     const earR = new THREE.Mesh(earGeo, jointMat);
     earR.position.set(0.088, 0.042, 0);
 
-    this.headGroup.add(skull, visor, noseBridge, jaw, earL, earR);
+    this.headGroup.add(skull, noseBridge, mouth, jaw, earL, earR, ...eyes);
     this.mannequinGroup.add(this.headGroup);
 
-    // Articulated hands (21 joints + 21 bone segments per hand)
+    // Articulated hands with a soft palm volume, plus the 21 tracked joints.
     for (const side of ['left', 'right']) {
-      const hMat = new THREE.MeshStandardMaterial({
-        color: side === 'left' ? '#22d3ee' : '#34d399',
-        roughness: 0.3,
-        metalness: 0.3,
-      });
+      const palm = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 14), clayMat);
+      palm.scale.set(0.035, 0.045, 0.012);
+      palm.castShadow = true;
+      palm.receiveShadow = true;
+      this.handsGroup.add(palm);
+      this.handPalmMeshes[side] = palm;
       for (let i = 0; i < HAND_BONE_PAIRS.length; i++) {
         const m = new THREE.Mesh(new THREE.CylinderGeometry(0.0082, 0.0102, 1, 8), clayMat);
         m.visible = false;
@@ -440,7 +452,7 @@ export class Studio3DViewer {
         this.handMeshes[side].push(m);
       }
       for (let i = 0; i < 21; i++) {
-        const j = new THREE.Mesh(new THREE.SphereGeometry(0.0105, 8, 8), hMat);
+        const j = new THREE.Mesh(new THREE.SphereGeometry(0.0105, 10, 8), clayMat);
         j.visible = false;
         this.handsGroup.add(j);
         this.handJointMeshes[side].push(j);
@@ -756,6 +768,9 @@ export class Studio3DViewer {
     if (isOcta) {
       const wScale = Math.max(0.5, Math.min(1.3, len * 2.1));
       obj.scale.set(wScale, len * 9.5, wScale);
+    } else if (obj.userData.capsuleRadius) {
+      const diameter = obj.userData.capsuleRadius * 2;
+      obj.scale.set(diameter, len * 0.5, diameter);
     } else {
       obj.scale.set(1, len, 1);
     }
@@ -793,6 +808,7 @@ export class Studio3DViewer {
     // Orient sculpted pelvis & ribcage
     this.orientTorsoBlock(this.pelvisMesh, joints.hips, joints.spine, joints.lHip, joints.rHip);
     this.orientTorsoBlock(this.chestMesh, joints.spine, joints.chest, joints.lShoulder, joints.rShoulder);
+    this.orientTorsoBlock(this.abdomenMesh, joints.hips, joints.spine, joints.lHip, joints.rHip);
 
     // Orient sculpted feet flat toward toes
     for (const [side, ank, foot] of [
@@ -838,7 +854,9 @@ export class Studio3DViewer {
       const pts = hands?.[side];
       const bones = this.handMeshes[side];
       const jMeshes = this.handJointMeshes[side];
+      const palm = this.handPalmMeshes[side];
       if (!pts || !wristPos) {
+        if (palm) palm.visible = false;
         for (const m of bones) m.visible = false;
         for (const j of jMeshes) j.visible = false;
         continue;
@@ -849,6 +867,45 @@ export class Studio3DViewer {
         y: wristPos.y + (p.y - w0.y),
         z: wristPos.z + (p.z - w0.z),
       }));
+      if (palm && placed.length >= 18) {
+        const centerMcp = {
+          x: (placed[5].x + placed[9].x + placed[13].x + placed[17].x) * 0.25,
+          y: (placed[5].y + placed[9].y + placed[13].y + placed[17].y) * 0.25,
+          z: (placed[5].z + placed[9].z + placed[13].z + placed[17].z) * 0.25,
+        };
+        const across = new THREE.Vector3(
+          placed[5].x - placed[17].x,
+          placed[5].y - placed[17].y,
+          placed[5].z - placed[17].z
+        );
+        const along = new THREE.Vector3(
+          centerMcp.x - placed[0].x,
+          centerMcp.y - placed[0].y,
+          centerMcp.z - placed[0].z
+        );
+        const width = Math.max(0.035, across.length());
+        const length = Math.max(0.045, along.length());
+        const xAxis = across.normalize();
+        const yAxis = along.normalize();
+        const zAxis = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
+        if (zAxis.lengthSq() > 0.01) {
+          yAxis.crossVectors(zAxis, xAxis).normalize();
+          palm.position.set(
+            (placed[0].x + centerMcp.x) * 0.5,
+            (placed[0].y + centerMcp.y) * 0.5,
+            (placed[0].z + centerMcp.z) * 0.5
+          );
+          palm.quaternion.setFromRotationMatrix(
+            new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis)
+          );
+          palm.scale.set(width * 0.62, length * 0.58, Math.min(width, length) * 0.24);
+          palm.visible = true;
+        } else {
+          palm.visible = false;
+        }
+      } else if (palm) {
+        palm.visible = false;
+      }
       for (let i = 0; i < placed.length; i++) {
         jMeshes[i].visible = true;
         jMeshes[i].position.set(placed[i].x, placed[i].y, placed[i].z);

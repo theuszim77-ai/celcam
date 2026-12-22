@@ -62,6 +62,12 @@
           <div class="hud-pill" id="hudTransport">WebRTC P2P</div>
         </div>
 
+        <div class="hud-metrics hidden" id="hudMetrics">
+          <span class="hm-chip hm-fps" id="hmFps" title="Frames recebidos ou decodificados por segundo">⏱ Vídeo — fps</span>
+          <span class="hm-chip hm-lat" id="hmLat" title="Tempo aproximado da inferência local; não representa a latência da rede">🧠 IA —</span>
+          <span class="hm-chip hm-res" id="hmRes" title="Resolução recebida">⛶ —</span>
+        </div>
+
         <div class="tracking-hud hidden" id="trackingHud"></div>
 
         <div class="idle-overlay" id="idleOverlay">
@@ -106,8 +112,8 @@
           </button>
           <select class="select-sm" id="selectResolution" title="Resolução desejada">
             <option value="480p">480p (Leve)</option>
-            <option value="720p" selected>720p HD</option>
-            <option value="1080p">1080p Full HD</option>
+            <option value="720p">720p HD</option>
+            <option value="1080p" selected>1080p Full HD · melhor nitidez</option>
           </select>
           <button class="btn btn-sm" id="btnMirror" disabled title="Espelhar horizontalmente (tecla M)">
             ↔ Espelhar
@@ -127,7 +133,7 @@
           <button class="btn btn-sm btn-studio3d" id="btnToggleStudio3D" title="Abrir réplica 3D estilo Blender e exportar animação">
             🧊 Estúdio 3D
           </button>
-          <button class="btn btn-sm btn-tracking" id="btnToggleTrackingPanel" title="Abrir/fechar todos os trackings">
+          <button class="btn btn-sm btn-tracking" id="btnToggleTrackingPanel" title="Abrir ou fechar as configurações de tracking" aria-controls="trackingPanel" aria-expanded="false">
             🎯 Tracking
           </button>
           <button class="btn btn-sm btn-skeleton" id="btnQuickSkeleton" title="Ativar/ocultar o esqueleto (tecla E)">
@@ -145,17 +151,21 @@
         </div>
       </div>
 
-      <section class="tracking-panel hidden" id="trackingPanel" aria-label="Configurações de tracking e esqueleto">
+      <section class="tracking-panel hidden" id="trackingPanel" aria-labelledby="trackingHeading">
         <div class="tp-section">
           <div class="tp-header">
-            <h3>🎯 Trackings em tempo real (100% local)</h3>
-            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-              <select class="select-sm" id="selectPoseQuality" title="Qualidade do modelo de tracking de corpo 3D">
-                <option value="lite" selected>Pose: Rápido (Lite)</option>
-                <option value="full">Pose: Alta (Full)</option>
+            <div class="tp-heading-copy">
+              <h3 id="trackingHeading">🎯 Tracking inteligente</h3>
+              <p>Pose, mãos e rosto processados no navegador.</p>
+            </div>
+            <div class="tp-actions">
+              <label class="sr-only" for="selectPoseQuality">Qualidade do tracking corporal</label>
+              <select class="select-sm" id="selectPoseQuality" title="Full prioriza detalhe; Lite reduz o uso de recursos">
+                <option value="full" selected>Pose: Alta (Full)</option>
+                <option value="lite">Pose: Rápida (Lite)</option>
               </select>
-              <button class="btn btn-sm" id="btnTrackAllOn">Ativar todos</button>
-              <button class="btn btn-sm" id="btnTrackAllOff">Limpar</button>
+              <button class="btn btn-sm" id="btnTrackAllOn" title="Ativa todos os modelos e pode usar mais processamento">Ativar tudo</button>
+              <button class="btn btn-sm" id="btnTrackAllOff">Desativar tudo</button>
             </div>
           </div>
 
@@ -179,7 +189,7 @@
             <label class="track-toggle" id="wrapTrackFace">
               <div class="track-toggle-info">
                 <strong>😊 Rosto e Expressões</strong>
-                <span id="statusTrackFace">478 pts + íris + emoções</span>
+                <span id="statusTrackFace">478 pontos + íris + expressões faciais</span>
               </div>
               <input type="checkbox" id="chkTrackFace" />
             </label>
@@ -200,8 +210,8 @@
               <input type="checkbox" id="chkTrackMotion" />
             </label>
           </div>
-          <div class="track-status-note" id="trackingStatusNote">
-            Ative um ou mais trackings acima. Os modelos rodam localmente no seu navegador (sem enviar vídeo para a nuvem).
+          <div class="track-status-note" id="trackingStatusNote" role="status" aria-live="polite" aria-atomic="true">
+            Ative um ou mais modos. A inferência roda no navegador; o vídeo usa P2P quando possível e pode passar pelo relay do servidor no fallback.
           </div>
         </div>
 
@@ -246,7 +256,8 @@
             </label>
             <label>
               Espessura:
-              <input type="range" id="rangeSkeletonWidth" min="1" max="5" step="0.5" value="2.5" />
+              <input type="range" id="rangeSkeletonWidth" min="1" max="5" step="0.5" value="2.5" aria-describedby="rangeSkeletonWidthValue" />
+              <output id="rangeSkeletonWidthValue" for="rangeSkeletonWidth">2,5 px</output>
             </label>
           </div>
         </div>

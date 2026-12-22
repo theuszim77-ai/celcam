@@ -51,8 +51,11 @@ O `render.yaml` na raiz já define um Web Service **free**:
 
 - Sem autenticação: foi feito para rede local confiável. Não exponha
   publicamente sem adicionar um token/pareamento.
-- WebRTC usa `iceServers: []` (LAN). Na internet pública tende a valer o
-  fallback MJPEG (~15 fps).
+- WebRTC usa STUN público (sem TURN). Na internet pública, quando o NAT não
+  permite conexão direta, vale o fallback MJPEG (~20 fps). O tracking roda
+  com inferências escalonadas (pose a cada frame; mãos/rosto/objetos em
+  frames alternados) e modelo de pose **Lite** por padrão para reduzir a
+  latência — dá para voltar ao Full no seletor de qualidade do painel.
 - A janela `/webcam` é captura de janela (OBS), não uma câmera virtual de
   sistema (`v4l2loopback` é apenas detectado, não configurado).
 - Gravações do Estúdio 3D ficam só em memória da aba, até exportar.

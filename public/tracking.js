@@ -7,7 +7,7 @@ import {
 } from '/vendor/mediapipe/vision_bundle.mjs';
 import { LandmarkListSmoother } from '/filters.js';
 
-const STORAGE_KEY = 'celcam_tracking_settings_v1';
+const STORAGE_KEY = 'celcam_tracking_settings_v2';
 
 const DEFAULT_SETTINGS = {
   pose: false,
@@ -15,7 +15,7 @@ const DEFAULT_SETTINGS = {
   face: false,
   objects: false,
   motion: false,
-  poseQuality: 'full', // 'full' | 'lite'
+  poseQuality: 'lite', // 'lite' (rápido, padrão) | 'full' (alta precisão)
   showSkeleton: true,
   skeletonOnly: false,
   showJoints: true,
@@ -203,15 +203,19 @@ export class CelCamTracker {
     this.inputCanvas = document.createElement('canvas');
     this.inputCtx = this.inputCanvas.getContext('2d');
 
-    // One-Euro smoothers for rock-solid 2D overlay & crisp tracking
+    // One-Euro smoothers: cutoff maior = menos atraso percebido (mais snappy)
     this.pose2DSmoothers = [
-      new LandmarkListSmoother({ minCutoff: 1.8, beta: 0.35 }),
-      new LandmarkListSmoother({ minCutoff: 1.8, beta: 0.35 }),
+      new LandmarkListSmoother({ minCutoff: 2.4, beta: 0.5 }),
+      new LandmarkListSmoother({ minCutoff: 2.4, beta: 0.5 }),
     ];
     this.hand2DSmoothers = [
-      new LandmarkListSmoother({ minCutoff: 2.2, beta: 0.45 }),
-      new LandmarkListSmoother({ minCutoff: 2.2, beta: 0.45 }),
+      new LandmarkListSmoother({ minCutoff: 2.8, beta: 0.6 }),
+      new LandmarkListSmoother({ minCutoff: 2.8, beta: 0.6 }),
     ];
+    // Escalonamento de inferência (perf): com vários modelos ativos, nem tudo
+    // roda a cada frame — pose é prioridade, mãos/rosto/objetos alternam.
+    this.frameSeq = 0;
+    this.inferEmaMs = 0;
     this.currentPoseModelQuality = null;
 
     // Motion tracking buffer
@@ -723,6 +727,28 @@ export class CelCamTracker {
     ctx.restore();
   }
 
+  // Com >=2 modelos ativos, escalona as inferências entre frames para não
+  // bloquear a main thread com tudo a cada frame: pose a cada frame novo,
+  // mãos em frames pares, rosto a cada 3 frames, objetos a cada 4.
+  shouldInfer(key) {
+    const active = ['pose', 'hands', 'face', 'objects'].filter(
+      (k) => this.settings[k] && this.models[k]
+    ).length;
+    if (active <= 1 || key === 'pose') return true;
+    if (key === 'hands') return this.frameSeq % 2 === 0;
+    if (key === 'face') return this.frameSeq % 3 === 0;
+    if (key === 'objects') return this.frameSeq % 4 === 2;
+    return true;
+  }
+
+  timedDetect(fn) {
+    const t0 = performance.now();
+    const out = fn();
+    const dt = performance.now() - t0;
+    this.inferEmaMs = this.inferEmaMs === 0 ? dt : this.inferEmaMs * 0.8 + dt * 0.2;
+    return out;
+  }
+
   processFrame() {
     if (!this.canvas || !this.ctx) return;
     if (!this.hasAnyTracking()) {
@@ -796,6 +822,7 @@ export class CelCamTracker {
       src.kind !== 'video' || (src.el.readyState >= 2 && src.el.currentTime !== this.lastVideoTime);
     let ts = this.lastTimestamp;
     if (canRunNewVideo) {
+      this.frameSeq++;
       if (src.kind === 'video') this.lastVideoTime = src.el.currentTime;
       ts = Math.max(Math.round(nowMs), this.lastTimestamp + 1);
       this.lastTimestamp = ts;
@@ -812,6 +839,7 @@ export class CelCamTracker {
       objectLabels: [],
       motionPercent: 0,
       trackingFps: this.summary.trackingFps,
+      inferMs: Math.round(this.inferEmaMs),
       waitingVideo: false,
       lastError: '',
     };
@@ -850,9 +878,9 @@ export class CelCamTracker {
 
       // 2. Object Detection (throttled ~120ms for smooth FPS)
       if (this.settings.objects && this.models.objects) {
-        if (canRunNewVideo && nowMs - this.lastObjectTs > 120) {
+        if (canRunNewVideo && this.shouldInfer('objects') && nowMs - this.lastObjectTs > 120) {
           this.lastObjectTs = nowMs;
-          this.lastObjectResult = this.models.objects.detectForVideo(mpInput, ts);
+          this.lastObjectResult = this.timedDetect(() => this.models.objects.detectForVideo(mpInput, ts));
         }
         const dets = this.lastObjectResult?.detections || [];
         newSummary.objectCount = dets.length;
@@ -893,8 +921,8 @@ export class CelCamTracker {
 
       // 3. Pose Tracking (33 points + skeleton + One-Euro stabilization)
       if (this.settings.pose && this.models.pose) {
-        if (canRunNewVideo || !this.lastPoseResult) {
-          this.lastPoseResult = this.models.pose.detectForVideo(mpInput, ts);
+        if ((canRunNewVideo && this.shouldInfer('pose')) || !this.lastPoseResult) {
+          this.lastPoseResult = this.timedDetect(() => this.models.pose.detectForVideo(mpInput, ts));
         }
         const rawPoses = this.lastPoseResult?.landmarks || [];
         const tSec = nowMs / 1000;
@@ -931,8 +959,8 @@ export class CelCamTracker {
 
       // 4. Hand Tracking (21 points x 2 + gestures + One-Euro stabilization)
       if (this.settings.hands && this.models.hands) {
-        if (canRunNewVideo || !this.lastHandResult) {
-          this.lastHandResult = this.models.hands.detectForVideo(mpInput, ts);
+        if ((canRunNewVideo && this.shouldInfer('hands')) || !this.lastHandResult) {
+          this.lastHandResult = this.timedDetect(() => this.models.hands.detectForVideo(mpInput, ts));
         }
         const rawHands = this.lastHandResult?.landmarks || [];
         const tSec = nowMs / 1000;
@@ -987,8 +1015,8 @@ export class CelCamTracker {
           ].filter(Boolean).map((s) => s.map((c) => [c.start, c.end]));
         }
 
-        if (canRunNewVideo || !this.lastFaceResult) {
-          this.lastFaceResult = this.models.face.detectForVideo(mpInput, ts);
+        if ((canRunNewVideo && this.shouldInfer('face')) || !this.lastFaceResult) {
+          this.lastFaceResult = this.timedDetect(() => this.models.face.detectForVideo(mpInput, ts));
         }
         const faces = this.lastFaceResult?.faceLandmarks || [];
         newSummary.faceCount = faces.length;

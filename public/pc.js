@@ -192,6 +192,9 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     if (summary.trackingFps > 0) {
       chips.push(`<span class="thud-chip">FPS IA: ${summary.trackingFps}</span>`);
     }
+    if (summary.inferMs > 0) {
+      chips.push(`<span class="thud-chip">IA ~${summary.inferMs}ms</span>`);
+    }
     trackingHud.innerHTML = chips.join('');
     trackingHud.classList.remove('hidden');
   }
@@ -646,7 +649,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
       if (activeDeviceId === deviceId && transportMode !== 'webrtc') {
         switchToMjpegFallback(deviceId);
       }
-    }, 6500);
+    }, 4000);
   }
 
   function switchToMjpegFallback(deviceId) {
@@ -706,7 +709,12 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
     }
     pendingCandidates = [];
 
-    const peer = new RTCPeerConnection({ iceServers: [] });
+    const peer = new RTCPeerConnection({
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ],
+    });
     pc = peer;
 
     peer.onicecandidate = (ev) => {
@@ -1161,7 +1169,7 @@ import { exportBVH, exportBlenderScript, exportJSON } from '/exporters.js';
 
     // Sync tracking preferences live with /webcam pop-out window
     window.addEventListener('storage', (ev) => {
-      if (ev.key === 'celcam_tracking_settings_v1') {
+      if (ev.key === 'celcam_tracking_settings_v2') {
         tracker.syncFromStorage();
       }
     });

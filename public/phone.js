@@ -193,8 +193,8 @@
         finally {
           mjpegInFlight = false;
         }
-      }, 'image/jpeg', 0.72);
-    }, 66); // ~15 FPS
+      }, 'image/jpeg', 0.68);
+    }, 50); // ~20 FPS (limite real depende de encode/rede; mjpegInFlight evita fila)
   }
 
   async function createAndSendOffer(targetPcId) {
@@ -208,7 +208,12 @@
     }
     pendingCandidates = [];
 
-    const peer = new RTCPeerConnection({ iceServers: [] });
+    const peer = new RTCPeerConnection({
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ],
+    });
     pc = peer;
 
     for (const track of localStream.getTracks()) {

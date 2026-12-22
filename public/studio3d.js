@@ -140,6 +140,7 @@ export class Studio3DViewer {
     this.currentJoints = makeDefaultJoints();
     this.lastGoodRaw = {};
     this.smoothers = {};
+    this.handSmoothers = { left: [], right: [] };
     this.lastHands = { left: null, right: null };
     this.hasLivePose = false;
 
@@ -545,11 +546,17 @@ export class Studio3DViewer {
         if (effectiveMirror) handed = handed === 'left' ? 'right' : 'left';
         const pts = data.handsWorld[i];
         if (!pts || pts.length < 21) continue;
-        nextHands[handed] = pts.map((p) => ({
-          x: p.x * signX * 1.12,
-          y: -p.y * 1.12,
-          z: -p.z * 1.12,
-        }));
+        const tSecHands = performance.now() / 1000;
+        const hp = this.getSmootherParams();
+        nextHands[handed] = pts.map((p, pi) => {
+          if (!this.handSmoothers[handed][pi]) {
+            this.handSmoothers[handed][pi] = new Point3DSmoother(hp);
+          }
+          return this.handSmoothers[handed][pi].filter(
+            { x: p.x * signX * 1.12, y: -p.y * 1.12, z: -p.z * 1.12 },
+            tSecHands
+          );
+        });
       }
     }
 

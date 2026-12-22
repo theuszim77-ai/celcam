@@ -1,6 +1,6 @@
 import * as THREE from '/vendor/three/three.module.js';
 import { OrbitControls } from '/vendor/three/OrbitControls.js';
-import { Point3DSmoother } from '/filters.js';
+import { OneEuroFilter, Point3DSmoother } from '/filters.js';
 
 // Anatomical bone lengths in meters (1.72m studio mannequin)
 const BONE_LEN = {
@@ -142,6 +142,15 @@ export class Studio3DViewer {
     this.dirty = true;
     this.lastGoodRaw = {};
     this.smoothers = {};
+    this.footDirectionSmoothers = {
+      left: new Point3DSmoother({ minCutoff: 1.25, beta: 0.12 }),
+      right: new Point3DSmoother({ minCutoff: 1.25, beta: 0.12 }),
+    };
+    this.lastFootDirections = {
+      left: { x: 0, y: -0.35, z: 0.94 },
+      right: { x: 0, y: -0.35, z: 0.94 },
+    };
+    this.groundOffsetSmoother = new OneEuroFilter({ minCutoff: 0.8, beta: 0.08 });
     this.handSmoothers = { left: [], right: [] };
     this.lastHands = { left: null, right: null };
     this.hasLivePose = false;
@@ -576,11 +585,14 @@ export class Studio3DViewer {
     const wl = data.poseWorld;
     const mp = (idx) => {
       const p = wl[idx];
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) {
+        return this.lastGoodRaw[idx] ? { ...this.lastGoodRaw[idx] } : { x: 0, y: 0, z: 0, visibility: 0 };
+      }
       const vis = p?.visibility ?? 1;
-      if (vis < 0.2 && this.lastGoodRaw[idx]) {
+      if (vis < 0.35 && this.lastGoodRaw[idx]) {
         return { ...this.lastGoodRaw[idx] };
       }
-      const mapped = { x: p.x * signX, y: -p.y, z: -p.z };
+      const mapped = { x: p.x * signX, y: -p.y, z: -p.z, visibility: vis };
       this.lastGoodRaw[idx] = mapped;
       return mapped;
     };
@@ -592,6 +604,7 @@ export class Studio3DViewer {
     let lWrR = mp(15), rWrR = mp(16);
     let lKneeR = mp(25), rKneeR = mp(26);
     let lAnkR = mp(27), rAnkR = mp(28);
+    let lHeelR = mp(29), rHeelR = mp(30);
     let lFootR = mp(31), rFootR = mp(32);
     const lEar = mp(7), rEar = mp(8), nose = mp(0);
 
@@ -602,6 +615,7 @@ export class Studio3DViewer {
       [lWrR, rWrR] = [rWrR, lWrR];
       [lKneeR, rKneeR] = [rKneeR, lKneeR];
       [lAnkR, rAnkR] = [rAnkR, lAnkR];
+      [lHeelR, rHeelR] = [rHeelR, lHeelR];
       [lFootR, rFootR] = [rFootR, lFootR];
     }
 
@@ -629,8 +643,27 @@ export class Studio3DViewer {
     const rKnee = stepAlong(rHip, rKneeR, BONE_LEN.upperLeg, { x: 0, y: -1, z: 0 });
     const lAnkle = stepAlong(lKnee, lAnkR, BONE_LEN.lowerLeg, { x: 0, y: -1, z: 0 });
     const rAnkle = stepAlong(rKnee, rAnkR, BONE_LEN.lowerLeg, { x: 0, y: -1, z: 0 });
-    const lFoot = stepAlong(lAnkle, lFootR, BONE_LEN.foot, { x: 0, y: -0.35, z: 0.94 });
-    const rFoot = stepAlong(rAnkle, rFootR, BONE_LEN.foot, { x: 0, y: -0.35, z: 0.94 });
+    const tSec = performance.now() / 1000;
+    const footFallback = { x: 0, y: -0.35, z: 0.94 };
+    const footDirection = (side, heel, toe) => {
+      const confidence = Math.min(heel.visibility ?? 1, toe.visibility ?? 1);
+      if (confidence < 0.35) return this.lastFootDirections[side];
+      const raw = normalizeVec({
+        x: toe.x - heel.x,
+        y: toe.y - heel.y,
+        z: toe.z - heel.z,
+      }, footFallback);
+      const stable = this.footDirectionSmoothers[side].filter(raw, tSec);
+      this.lastFootDirections[side] = normalizeVec(stable, footFallback);
+      return this.lastFootDirections[side];
+    };
+    const placeFoot = (ankle, dir) => ({
+      x: ankle.x + dir.x * BONE_LEN.foot,
+      y: ankle.y + dir.y * BONE_LEN.foot,
+      z: ankle.z + dir.z * BONE_LEN.foot,
+    });
+    const lFoot = placeFoot(lAnkle, footDirection('left', lHeelR, lFootR));
+    const rFoot = placeFoot(rAnkle, footDirection('right', rHeelR, rFootR));
 
     // Prefer high-accuracy FaceLandmarker head forward vector when available
     let headFwd = normalizeVec({
@@ -654,13 +687,12 @@ export class Studio3DViewer {
 
     // Ground lowest foot/ankle firmly at floor level y = 0.03
     const lowestY = Math.min(lAnkle.y, rAnkle.y, lFoot.y, rFoot.y);
-    const offsetY = -lowestY + 0.04;
+    const offsetY = this.groundOffsetSmoother.filter(-lowestY + 0.04, tSec);
     for (const k of Object.keys(locked)) {
       if (k !== 'headFwd') locked[k].y += offsetY;
     }
 
     // Apply One-Euro smoothing per joint (rock steady when still, snappy when moving!)
-    const tSec = performance.now() / 1000;
     const params = this.getSmootherParams();
     const smoothed = {};
     for (const k of Object.keys(locked)) {
@@ -668,6 +700,19 @@ export class Studio3DViewer {
         this.smoothers[k] = new Point3DSmoother(params);
       }
       smoothed[k] = this.smoothers[k].filter(locked[k], tSec);
+    }
+    // Keep each foot rigid after filtering its ankle and toe independently.
+    for (const [ankleKey, footKey] of [['lAnkle', 'lFoot'], ['rAnkle', 'rFoot']]) {
+      const dir = normalizeVec({
+        x: smoothed[footKey].x - smoothed[ankleKey].x,
+        y: smoothed[footKey].y - smoothed[ankleKey].y,
+        z: smoothed[footKey].z - smoothed[ankleKey].z,
+      }, footFallback);
+      smoothed[footKey] = {
+        x: smoothed[ankleKey].x + dir.x * BONE_LEN.foot,
+        y: smoothed[ankleKey].y + dir.y * BONE_LEN.foot,
+        z: smoothed[ankleKey].z + dir.z * BONE_LEN.foot,
+      };
     }
 
     this.currentJoints = smoothed;
